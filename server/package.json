@@ -5,6 +5,7 @@
   "description": "Server-side API for PDF extraction using Gemini",
   "main": "index.js",
   "scripts": {
+    "build": "echo 'No build step for Express API'",
     "start": "node index.js",
     "dev": "node --watch index.js"
   },
