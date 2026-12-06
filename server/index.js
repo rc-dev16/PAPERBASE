@@ -9,12 +9,14 @@ import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenerativeAI } from '@google/generative-ai';
 import { initSchema, checkDbHealth } from './db.js';
+import { isR2Configured } from './r2.js';
 import { requireAuth } from './middleware/auth.js';
 import projectsRouter from './routes/projects.js';
 import documentsRouter from './routes/documents.js';
 import notesRouter from './routes/notes.js';
 import highlightsRouter from './routes/highlights.js';
 import citationsRouter from './routes/citations.js';
+import filesRouter from './routes/files.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -47,6 +49,7 @@ app.use(
           'https://*.clerk.accounts.dev',
           'https://clerk.com',
           'https://clerk-telemetry.com',
+          'https://*.r2.cloudflarestorage.com',
         ],
         workerSrc: ["'self'", 'blob:'],
         frameSrc: [
@@ -93,6 +96,15 @@ const extractLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: 'PDF extraction rate limit exceeded. Please wait before trying again.' },
+});
+
+const filesLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 60,
+  keyGenerator: (req) => req.userId || req.ip,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'File storage rate limit exceeded. Please try again later.' },
 });
 
 app.use('/api', apiLimiter);
@@ -166,15 +178,17 @@ app.get('/health', async (req, res) => {
     geminiConfigured: !!genAI,
     dbConfigured: db.configured,
     dbConnected: db.connected,
+    r2Configured: isR2Configured(),
   });
 });
 
-// Authenticated PostgreSQL CRUD routes
+// Authenticated PostgreSQL CRUD & R2 storage routes
 app.use('/api/projects', requireAuth, projectsRouter);
 app.use('/api/documents', requireAuth, documentsRouter);
 app.use('/api/notes', requireAuth, notesRouter);
 app.use('/api/highlights', requireAuth, highlightsRouter);
 app.use('/api/citations', requireAuth, citationsRouter);
+app.use('/api/files', requireAuth, filesLimiter, filesRouter);
 
 // Authenticated PDF extraction endpoint (in-memory only, zero disk storage)
 app.post('/api/extract-pdf', requireAuth, extractLimiter, upload.single('pdf'), async (req, res) => {

@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { query, withTransaction } from '../db.js';
+import { deleteR2Object, isR2Configured } from '../r2.js';
 
 const router = Router();
 
@@ -150,11 +151,11 @@ router.patch('/trash', async (req, res, next) => {
 });
 
 /**
- * DELETE /api/documents/:id — Hard delete a document and clean up unreferenced files metadata.
+ * DELETE /api/documents/:id — Hard delete a document and clean up unreferenced files & R2 object.
  */
 router.delete('/:id', async (req, res, next) => {
   try {
-    const deleted = await withTransaction(async (client) => {
+    const cleanup = await withTransaction(async (client) => {
       const { rows } = await client.query(
         `DELETE FROM documents d
          USING projects p
@@ -165,22 +166,31 @@ router.delete('/:id', async (req, res, next) => {
         [req.userId, req.params.id]
       );
 
-      if (rows.length === 0) return false;
+      if (rows.length === 0) return { deleted: false };
 
       const fileHash = rows[0].file_hash;
+      const { rows: fileRows } = await client.query(
+        `SELECT storage_url FROM files WHERE file_hash = $1 FOR UPDATE`,
+        [fileHash]
+      );
+      const storageUrl = fileRows[0]?.storage_url || '';
+
       const { rows: refRows } = await client.query(
         `SELECT COUNT(*)::int AS active_count FROM documents WHERE file_hash = $1`,
         [fileHash]
       );
 
       if ((refRows[0]?.active_count ?? 1) === 0) {
+        if (storageUrl.startsWith('r2:') && isR2Configured()) {
+          await deleteR2Object(fileHash);
+        }
         await client.query(`DELETE FROM files WHERE file_hash = $1`, [fileHash]);
       }
 
-      return true;
+      return { deleted: true };
     });
 
-    res.json({ success: deleted });
+    res.json({ success: cleanup.deleted });
   } catch (err) {
     next(err);
   }

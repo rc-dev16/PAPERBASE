@@ -38,6 +38,7 @@ import {
   getGlobalFile 
 } from '@/utils/globalFileStore';
 import { canUploadFile } from '@/utils/storageUsage';
+import { uploadPdfToR2, downloadPdfFromR2 } from '@/utils/uploadPdfToR2';
 import { syncDocumentToBackend, syncDocumentsTrashState, loadDocumentsFromBackend } from '@/utils/documentSync';
 import { syncProjectToBackend, updateProjectLastAccessed } from '@/utils/projectSync';
 import { syncCitationToBackend, syncCitationsToBackend } from '@/utils/citationSync';
@@ -320,10 +321,22 @@ export const ProjectPage = () => {
 
       try {
         // Try loading from global file store first
-        const file = await getGlobalFile(activeDoc.fileHash, activeDoc.fileName);
-        
+        let file = await getGlobalFile(activeDoc.fileHash, activeDoc.fileName);
+
+        if (!file && apiClient) {
+          // Cache miss in IndexedDB: recover directly from Cloudflare R2
+          try {
+            file = await downloadPdfFromR2(activeDoc.fileHash, activeDoc.fileName, apiClient);
+            if (file) {
+              await saveGlobalFile(activeDoc.fileHash, file).catch(() => {});
+            }
+          } catch {
+            // File not in R2 or offline
+          }
+        }
+
         if (file) {
-          // File found in global store
+          // File found locally or recovered from R2
           const fileMap = new Map(documentFilesRef.current);
           fileMap.set(activeDoc.id, file);
           documentFilesRef.current = fileMap;
@@ -335,7 +348,7 @@ export const ProjectPage = () => {
     };
 
     loadFileOnDemand();
-  }, [activePdfId, documents, documentFiles]);
+  }, [activePdfId, documents, documentFiles, apiClient]);
 
   // Track which documents have been extracted to avoid re-extraction
   // Use file name + size as unique identifier (more reliable than just ID)
@@ -738,7 +751,7 @@ export const ProjectPage = () => {
         return;
       }
 
-      // STEP 2: Validate file size before storing in local IndexedDB (no server PDF upload)
+      // STEP 2: Validate file size before storing locally & uploading to R2
       try {
         await canUploadFile(file);
       } catch (error) {
@@ -766,6 +779,31 @@ export const ProjectPage = () => {
           });
           return;
         }
+      }
+
+      // STEP 3.5: Direct upload to Cloudflare R2 (presigned URL + SHA-256 dedup, zero VPS bytes)
+      try {
+        if (apiClient) {
+          await uploadPdfToR2(file, fileHash, apiClient);
+        }
+      } catch (error) {
+        const errorMessage = error instanceof Error ? error.message : String(error);
+        if (errorMessage.includes('Storage limit reached') || errorMessage.includes('50 MB')) {
+          setUploadLoading(false);
+          toast({
+            title: errorMessage.includes('50 MB') ? 'File too large' : 'Storage limit reached',
+            description: errorMessage,
+            variant: 'destructive',
+          });
+          return;
+        }
+
+        // Non-blocking fallback: IndexedDB remains primary working copy
+        toast({
+          title: 'Cloud backup skipped',
+          description: 'Saved locally in browser, but cloud R2 upload failed. You can still read and annotate.',
+          variant: 'destructive',
+        });
       }
 
       // STEP 4: Check Global Knowledge Store - extract only if not exists
