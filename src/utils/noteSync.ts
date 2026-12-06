@@ -1,18 +1,10 @@
 /**
- * Note Sync to Supabase Backend
- * 
- * Mirrors localStorage notes to Supabase for durability & recovery.
- * IndexedDB/localStorage is the source of truth - backend is backup only.
- * 
- * Non-blocking: failures are logged but don't stop the app.
+ * Note Sync to Express + PostgreSQL Backend
  */
 
-import { supabase } from "@/lib/supabase";
+import type { ApiClient } from "@/lib/apiClient";
 import type { Note } from "@/types/note";
 
-/**
- * Backend note row (matches Supabase schema)
- */
 interface BackendNote {
   id: string;
   document_id: string;
@@ -22,12 +14,9 @@ interface BackendNote {
   updated_at?: string;
 }
 
-/**
- * Convert frontend Note to backend format
- */
 function toBackendNote(note: Note): BackendNote | null {
-  // Validate required fields
-  if (!note.id || !note.pdfId || !note.content) {return null;
+  if (!note.id || !note.pdfId || !note.content) {
+    return null;
   }
 
   return {
@@ -40,101 +29,90 @@ function toBackendNote(note: Note): BackendNote | null {
   };
 }
 
-/**
- * Sync a single note to Supabase (upsert)
- * Non-blocking: logs errors but doesn't throw
- * 
- * @param note - Frontend note to sync
- * @returns true if successful, false otherwise
- */
-export async function syncNoteToBackend(note: Note): Promise<boolean> {
+export async function syncNoteToBackend(
+  note: Note,
+  apiClient?: ApiClient | null
+): Promise<boolean> {
   try {
+    if (!apiClient) return false;
     const backendNote = toBackendNote(note);
-    if (!backendNote) {
-      return false;
-    }
+    if (!backendNote) return false;
 
-    // Upsert: insert if new, update if exists
-    const { error } = await supabase
-      .from("notes")
-      .upsert(backendNote, {
-        onConflict: "id",
-      });
-
-    if (error) {return false;
-    }return true;
-  } catch (error) {return false;
+    await apiClient.request("/api/notes", {
+      method: "PUT",
+      body: JSON.stringify({ note: backendNote }),
+    });
+    return true;
+  } catch {
+    return false;
   }
 }
 
-/**
- * Sync multiple notes to Supabase (batch upsert)
- * Non-blocking: logs errors but doesn't throw
- * 
- * @param notes - Array of frontend notes to sync
- * @returns Number of successfully synced notes
- */
-export async function syncNotesToBackend(notes: Note[]): Promise<number> {
+export async function syncNotesToBackend(
+  notes: Note[],
+  apiClient?: ApiClient | null
+): Promise<number> {
   try {
+    if (!apiClient) return 0;
     const backendNotes = notes
       .map(toBackendNote)
       .filter((n): n is BackendNote => n !== null);
 
-    if (backendNotes.length === 0) {
-      return 0;
-    }
+    if (backendNotes.length === 0) return 0;
 
-    // Batch upsert
-    const { error } = await supabase
-      .from("notes")
-      .upsert(backendNotes, {
-        onConflict: "id",
-      });
-
-    if (error) {return 0;
-    }return backendNotes.length;
-  } catch (error) {return 0;
+    const data = await apiClient.request<{ count?: number }>("/api/notes", {
+      method: "PUT",
+      body: JSON.stringify({ notes: backendNotes }),
+    });
+    return data.count ?? backendNotes.length;
+  } catch {
+    return 0;
   }
 }
 
-/**
- * Load notes from Supabase (for recovery)
- * Used only when IndexedDB is empty or user explicitly restores
- * 
- * @param documentId - Document ID to load notes for
- * @returns Array of frontend notes or empty array on error
- */
-export async function loadNotesFromBackend(documentId: string): Promise<Note[]> {
+export async function deleteNoteFromBackend(
+  noteId: string,
+  apiClient?: ApiClient | null
+): Promise<boolean> {
   try {
-    const { data, error } = await supabase
-      .from("notes")
-      .select("*")
-      .eq("document_id", documentId)
-      .order("created_at", { ascending: true });
+    if (!apiClient || !noteId) return false;
+    await apiClient.request(`/api/notes/${encodeURIComponent(noteId)}`, {
+      method: "DELETE",
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
 
-    if (error) {return [];
-    }
+export async function loadNotesFromBackend(
+  documentId: string,
+  apiClient?: ApiClient | null
+): Promise<Note[]> {
+  try {
+    if (!apiClient || !documentId) return [];
 
-    if (!data) {
-      return [];
-    }
+    const data = await apiClient.request<{ notes?: BackendNote[] }>(
+      `/api/notes/document/${encodeURIComponent(documentId)}`,
+      { method: "GET" }
+    );
 
-    // Convert backend format to frontend format
-    // Note: We need userId, projectId, pageNumber, anchorType, and position from context
-    // Full recovery would need to fetch document to get these
-    const frontendNotes: Note[] = data.map((row) => ({
+    if (!data?.notes) return [];
+
+    return data.notes.map((row) => ({
       id: row.id,
-      userId: "", // Will be set by caller
-      projectId: "", // Will be set by caller
+      userId: "",
+      projectId: "",
       pdfId: row.document_id,
-      pageNumber: 0, // Will be set by caller or from document
+      pageNumber: 0,
       anchorType: row.highlight_id ? "highlight" : "page",
       highlightId: row.highlight_id || null,
-      position: { x: 0, y: 0 }, // Will be set by caller or from highlight
+      position: { x: 0, y: 0 },
       content: row.content,
       createdAt: row.created_at || new Date().toISOString(),
       updatedAt: row.updated_at || new Date().toISOString(),
-    }));return frontendNotes;
-  } catch (error) {return [];
+    }));
+  } catch {
+    return [];
   }
 }

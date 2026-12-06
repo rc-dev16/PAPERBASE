@@ -8,7 +8,7 @@ import { useToast } from '@/components/ui/use-toast';
 import { Plus, Search, FolderOpen, FileText, Upload, Layers, Clock, ChevronDown, ChevronUp, Trash2 } from 'lucide-react';
 import { DashboardHeader } from '@/components/DashboardHeader';
 import { syncProjectToBackend, syncProjectsToBackend, loadProjectsFromBackend, deleteProjectFromBackend } from '@/utils/projectSync';
-import { useSupabaseClient } from '@/hooks/useSupabaseClient';
+import { useApiClient } from '@/hooks/useApiClient';
 import { getProjectsStorageKey } from '@/utils/projectStorage';
 import {
   AlertDialog,
@@ -21,7 +21,7 @@ import {
 
 export const DashboardPage = () => {
   const { user } = useUser();
-  const supabase = useSupabaseClient(); // Get authenticated Supabase client for RLS
+  const apiClient = useApiClient(); // Clerk-authenticated Express API client
   const { toast } = useToast();
   const [searchQuery, setSearchQuery] = useState('');
   const [projects, setProjects] = useState<Project[]>([]);
@@ -62,8 +62,8 @@ export const DashboardPage = () => {
         }
 
         // If localStorage is empty, try to load from backend
-        if (supabase) {
-          const backendProjects = await loadProjectsFromBackend(user.id, supabase);
+        if (apiClient) {
+          const backendProjects = await loadProjectsFromBackend(user.id, apiClient);
           if (backendProjects.length > 0) {
             // Save to localStorage for next time
             window.localStorage.setItem(storageKey, JSON.stringify(backendProjects));
@@ -82,7 +82,7 @@ export const DashboardPage = () => {
     };
 
     loadProjects();
-  }, [user?.id, supabase]);
+  }, [user?.id, apiClient]);
 
   // Persist projects to user-specific localStorage and sync to backend
   useEffect(() => {
@@ -94,11 +94,11 @@ export const DashboardPage = () => {
       const storageKey = getProjectsStorageKey(user.id);
       window.localStorage.setItem(storageKey, JSON.stringify(projects));// Sync projects to backend (non-blocking, IndexedDB-first)
       // Pass authenticated client for RLS protection
-      if (supabase) {
-        syncProjectsToBackend(projects, user.id, supabase).catch((error) => {});
+      if (apiClient) {
+        syncProjectsToBackend(projects, user.id, apiClient).catch((error) => {});
       }
     } catch (err) {}
-  }, [projects, user?.id, supabase, isLoadingProjects]);
+  }, [projects, user?.id, apiClient, isLoadingProjects]);
 
   // Update collapsed state when projects change
   useEffect(() => {
@@ -141,8 +141,8 @@ export const DashboardPage = () => {
     setProjects((prev) => {
       const updated = [newProject, ...prev];// Sync new project to backend (non-blocking, IndexedDB-first)
       // Pass authenticated client for RLS protection
-      if (user?.id && supabase) {
-        syncProjectToBackend(newProject, user.id, supabase).catch((error) => {});
+      if (user?.id && apiClient) {
+        syncProjectToBackend(newProject, user.id, apiClient).catch((error) => {});
       }
       
       return updated;
@@ -187,8 +187,8 @@ export const DashboardPage = () => {
       window.localStorage.setItem(storageKey, JSON.stringify(updatedProjects));
 
       // 4. Delete from backend (non-blocking)
-      if (supabase) {
-        deleteProjectFromBackend(projectId, user.id, supabase).catch((error) => {});
+      if (apiClient) {
+        deleteProjectFromBackend(projectId, user.id, apiClient).catch((error) => {});
       }
 
       toast({

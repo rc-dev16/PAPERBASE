@@ -1,0 +1,69 @@
+name: Deploy Paperbase to InterServer
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install frontend dependencies & typecheck
+        run: |
+          npm ci
+          npx tsc --noEmit
+
+      - name: Build Vite frontend bundle (offloaded from 1-core VPS)
+        env:
+          VITE_CLERK_PUBLISHABLE_KEY: ${{ secrets.VITE_CLERK_PUBLISHABLE_KEY }}
+          VITE_API_URL: https://paperbase-hub.duckdns.org
+        run: npm run build
+
+      - name: Package release bundle
+        run: tar -czf release.tar.gz dist server docker-compose.yml .dockerignore deploy.sh scripts
+
+      - name: Copy release bundle to InterServer VPS
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USERNAME }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          source: release.tar.gz
+          target: /opt/paperbase
+
+      - name: Deploy & restart containers on VPS
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USERNAME }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          script: |
+            set -euo pipefail
+            mkdir -p /opt/paperbase
+            cd /opt/paperbase
+            tar -xzf release.tar.gz
+            rm -f release.tar.gz
+
+            cat << 'EOF' > .env
+            POSTGRES_USER=${{ secrets.POSTGRES_USER }}
+            POSTGRES_PASSWORD=${{ secrets.POSTGRES_PASSWORD }}
+            POSTGRES_DB=${{ secrets.POSTGRES_DB }}
+            CLERK_SECRET_KEY=${{ secrets.CLERK_SECRET_KEY }}
+            GEMINI_API_KEY=${{ secrets.GEMINI_API_KEY }}
+            ALLOWED_ORIGIN=https://paperbase-hub.duckdns.org
+            EOF
+            chmod 600 .env
+
+            chmod +x deploy.sh scripts/*.sh
+            bash deploy.sh

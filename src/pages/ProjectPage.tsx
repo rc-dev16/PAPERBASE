@@ -1,7 +1,7 @@
 import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { useParams, useLocation } from 'react-router-dom';
 import { useUser } from '@clerk/clerk-react';
-import { useSupabaseClient } from '@/hooks/useSupabaseClient';
+import { useApiClient } from '@/hooks/useApiClient';
 import { motion, AnimatePresence } from 'framer-motion';
 import { nanoid } from 'nanoid';
 import { WorkspaceSidebar } from '@/components/workspace/WorkspaceSidebar';
@@ -15,7 +15,7 @@ import {
   updateNoteInStorage,
   deleteNoteFromStorage,
 } from '@/utils/noteStorage';
-import { syncNoteToBackend, syncNotesToBackend } from '@/utils/noteSync';
+import { syncNotesToBackend, deleteNoteFromBackend } from '@/utils/noteSync';
 import { CitationHelper } from '@/components/workspace/CitationHelper';
 import { PaperDetails } from '@/components/workspace/PaperDetails';
 import { HighlightsPanel } from '@/components/workspace/HighlightsPanel';
@@ -26,7 +26,7 @@ import {
   addHighlightToStorage,
   deleteHighlightFromStorage,
 } from '@/utils/highlightStorage';
-import { syncHighlightToBackend, syncHighlightsToBackend } from '@/utils/highlightSync';
+import { syncHighlightsToBackend, deleteHighlightFromBackend } from '@/utils/highlightSync';
 import { AddDocumentDialog } from '@/components/workspace/AddDocumentDialog';
 import { NoteEditorDialog } from '@/components/workspace/NoteEditorDialog';
 import { MultiStepLoader } from '@/components/ui/multi-step-loader';
@@ -37,8 +37,8 @@ import {
   saveGlobalFile, 
   getGlobalFile 
 } from '@/utils/globalFileStore';
-import { uploadPdfToSupabase } from '@/utils/uploadPdfToSupabase';
-import { syncDocumentToBackend, syncDocumentsTrashState } from '@/utils/documentSync';
+import { canUploadFile } from '@/utils/storageUsage';
+import { syncDocumentToBackend, syncDocumentsTrashState, loadDocumentsFromBackend } from '@/utils/documentSync';
 import { syncProjectToBackend, updateProjectLastAccessed } from '@/utils/projectSync';
 import { syncCitationToBackend, syncCitationsToBackend } from '@/utils/citationSync';
 import type { CitationFormat } from '@/utils/citationSync';
@@ -109,7 +109,7 @@ export const ProjectPage = () => {
   const state = (location.state || {}) as { projectName?: string; description?: string };
   const { toast } = useToast();
   const { user } = useUser();
-  const supabase = useSupabaseClient(); // Get authenticated Supabase client for RLS
+  const apiClient = useApiClient(); // Clerk-authenticated Express API client
 
   const [activePdfId, setActivePdfId] = useState<string | null>(null);
   const [documents, setDocuments] = useState<Document[]>([]);
@@ -180,11 +180,11 @@ export const ProjectPage = () => {
 
   // Update project last_accessed when project is accessed
   useEffect(() => {
-    if (!project || !user?.id) return;
-    
+    if (!project || !user?.id || !apiClient) return;
+
     // Update last_accessed in backend (non-blocking)
-    updateProjectLastAccessed(project.id, user.id).catch((error) => {});
-  }, [project?.id, user?.id]);
+    updateProjectLastAccessed(project.id, user.id, apiClient).catch((error) => {});
+  }, [project?.id, user?.id, apiClient]);
 
   // Load documents and notes from localStorage for this project
   useEffect(() => {
@@ -192,12 +192,19 @@ export const ProjectPage = () => {
 
     const loadFiles = async () => {
       try {
-        const storedDocs = window.localStorage.getItem(`project-${project.id}-documents`);
+        let storedDocs = window.localStorage.getItem(`project-${project.id}-documents`);
+        if (!storedDocs && apiClient) {
+          const backendDocs = await loadDocumentsFromBackend(project.id, apiClient);
+          if (backendDocs.length > 0) {
+            storedDocs = JSON.stringify(backendDocs);
+            window.localStorage.setItem(`project-${project.id}-documents`, storedDocs);
+          }
+        }
         if (storedDocs) {
           const parsed = JSON.parse(storedDocs) as Document[];
-          
+
           // Opportunistic cleanup: clean expired trash on load
-          await cleanupExpiredTrash(parsed, user?.id, project.id);
+          await cleanupExpiredTrash(parsed, user?.id, project.id, apiClient);
           // Reload after cleanup to get updated documents
           const afterCleanup = window.localStorage.getItem(`project-${project.id}-documents`);
           const cleanedDocs = afterCleanup ? (JSON.parse(afterCleanup) as Document[]) : parsed;
@@ -281,7 +288,7 @@ export const ProjectPage = () => {
               Object.entries(highlightsByDoc).forEach(([docId, docHighlights]) => {
                 const doc = documents.find(d => d.id === docId);
                 if (doc?.fileHash) {
-                  syncHighlightsToBackend(docHighlights, doc.fileHash).catch((error) => {});
+                  syncHighlightsToBackend(docHighlights, doc.fileHash, apiClient).catch((error) => {});
                 }
               });
             }
@@ -291,7 +298,7 @@ export const ProjectPage = () => {
     };
 
     loadFiles();
-  }, [project?.id, user?.id]);
+  }, [project?.id, user?.id, apiClient]);
 
   // Load file on demand when active document changes (lazy loading)
   useEffect(() => {
@@ -313,7 +320,7 @@ export const ProjectPage = () => {
 
       try {
         // Try loading from global file store first
-        let file = await getGlobalFile(activeDoc.fileHash, activeDoc.fileName);
+        const file = await getGlobalFile(activeDoc.fileHash, activeDoc.fileName);
         
         if (file) {
           // File found in global store
@@ -321,40 +328,6 @@ export const ProjectPage = () => {
           fileMap.set(activeDoc.id, file);
           documentFilesRef.current = fileMap;
           setDocumentFiles(new Map(fileMap));
-        } else if (supabase && activeDoc.fileHash) {
-          // File not in global store, try downloading from Supabase Storage
-          try {
-            const storagePath = `${activeDoc.fileHash}.pdf`;
-            const { data, error } = await supabase.storage
-              .from('files')
-              .download(storagePath);
-
-            if (error) {
-              return;
-            }
-
-            if (data) {
-              // Convert Blob to File
-              file = new File([data], activeDoc.fileName, { 
-                type: activeDoc.fileType || 'application/pdf' 
-              });
-              
-              // Save to global store for future use
-              try {
-                await saveGlobalFile(activeDoc.fileHash, file);
-              } catch (saveError) {
-                // Error saving file
-              }
-
-              // Add to document files
-              const fileMap = new Map(documentFilesRef.current);
-              fileMap.set(activeDoc.id, file);
-              documentFilesRef.current = fileMap;
-              setDocumentFiles(new Map(fileMap));
-            }
-          } catch (downloadError) {
-            // Error downloading file
-          }
         }
       } catch (error) {
         // Error loading file
@@ -362,7 +335,7 @@ export const ProjectPage = () => {
     };
 
     loadFileOnDemand();
-  }, [activePdfId, documents, documentFiles, supabase]);
+  }, [activePdfId, documents, documentFiles]);
 
   // Track which documents have been extracted to avoid re-extraction
   // Use file name + size as unique identifier (more reliable than just ID)
@@ -458,7 +431,7 @@ export const ProjectPage = () => {
       // Mark as extracting
       extractingRef.current.add(activePdfId);
 
-      try {const extractedData = await extractPDFInfo(file);
+      try {const extractedData = await extractPDFInfo(file, apiClient);
 
         // Save to Global Knowledge Store (by fileHash)
         if (activeDoc.fileHash) {
@@ -560,8 +533,8 @@ export const ProjectPage = () => {
     setNotes(updated);
     
     // Sync to backend (non-blocking, IndexedDB-first)
-    syncNotesToBackend(updated).catch((error) => {});
-  }, [project, user?.id]);
+    syncNotesToBackend(updated, apiClient).catch((error) => {});
+  }, [project, user?.id, apiClient]);
 
   const handleNoteUpdate = useCallback((noteId: string, content: string) => {
     if (!project || !user?.id) return;
@@ -570,8 +543,8 @@ export const ProjectPage = () => {
     setNotes(updated);
     
     // Sync to backend (non-blocking, IndexedDB-first)
-    syncNotesToBackend(updated).catch((error) => {});
-  }, [project, user?.id]);
+    syncNotesToBackend(updated, apiClient).catch((error) => {});
+  }, [project, user?.id, apiClient]);
 
   const handleNoteDelete = useCallback((noteId: string) => {
     if (!project || !user?.id) return;
@@ -579,9 +552,9 @@ export const ProjectPage = () => {
     const updated = deleteNoteFromStorage(user.id, project.id, noteId);
     setNotes(updated);
     
-    // Sync to backend (non-blocking, IndexedDB-first)
-    syncNotesToBackend(updated).catch((error) => {});
-  }, [project, user?.id]);
+    // Delete from backend (non-blocking, IndexedDB-first)
+    deleteNoteFromBackend(noteId, apiClient).catch((error) => {});
+  }, [project, user?.id, apiClient]);
 
   const handleNoteClick = useCallback((note: Note) => {
     // Navigate to the note
@@ -643,8 +616,8 @@ export const ProjectPage = () => {
         setProjectRefreshKey((prev) => prev + 1); // Trigger project re-computation
         
         // Sync updated project to backend (non-blocking, IndexedDB-first)
-        if (user?.id) {
-          syncProjectToBackend(updatedProjects[projectIndex], user.id).catch((error) => {});
+        if (user?.id && apiClient) {
+          syncProjectToBackend(updatedProjects[projectIndex], user.id, apiClient).catch((error) => {});
         }
         
         toast({
@@ -698,8 +671,8 @@ export const ProjectPage = () => {
         setProjectRefreshKey((prev) => prev + 1);
         
         // Sync updated project to backend (non-blocking, IndexedDB-first)
-        if (user?.id) {
-          syncProjectToBackend(updatedProjects[projectIndex], user.id).catch((error) => {});
+        if (user?.id && apiClient) {
+          syncProjectToBackend(updatedProjects[projectIndex], user.id, apiClient).catch((error) => {});
         }
         
         toast({
@@ -735,7 +708,7 @@ export const ProjectPage = () => {
       const storedDocs = window.localStorage.getItem(`project-${project.id}-documents`);
       if (storedDocs) {
         const parsed = JSON.parse(storedDocs) as Document[];
-        await cleanupExpiredTrash(parsed, user?.id, project.id);
+        await cleanupExpiredTrash(parsed, user?.id, project.id, apiClient);
       }
     } catch (error) {// Continue with upload even if cleanup fails
     }
@@ -765,11 +738,23 @@ export const ProjectPage = () => {
         return;
       }
 
-      // STEP 2: Check Global File Store
+      // STEP 2: Validate file size before storing in local IndexedDB (no server PDF upload)
+      try {
+        await canUploadFile(file);
+      } catch (error) {
+        setUploadLoading(false);
+        toast({
+          title: 'File too large',
+          description: error instanceof Error ? error.message : 'File exceeds size limit.',
+          variant: 'destructive',
+        });
+        return;
+      }
+
+      // STEP 3: Check Global File Store (IndexedDB)
       const fileExists = await hasGlobalFile(fileHash);
       
       if (!fileExists) {
-        // STEP 3: Save to Global File Store
         try {
           await saveGlobalFile(fileHash, file);
         } catch (error) {
@@ -783,39 +768,6 @@ export const ProjectPage = () => {
         }
       }
 
-      // STEP 3.5: Upload to Supabase Storage (durable backup)
-      // This happens after IndexedDB save because IndexedDB is the working copy
-      // Storage limit checks happen inside uploadPdfToSupabase (after dedup check)
-      // Pass authenticated client for RLS protection
-      try {
-        if (supabase) {
-          await uploadPdfToSupabase(file, fileHash, supabase);
-        }
-      } catch (error) {
-        const errorMessage = error instanceof Error ? error.message : String(error);
-        
-        // Check if it's a storage limit error
-        if (errorMessage.includes('Storage limit reached') || errorMessage.includes('File exceeds')) {
-          setUploadLoading(false);
-          toast({
-            title: errorMessage.includes('File exceeds') ? 'File too large' : 'Storage limit reached',
-            description: errorMessage.includes('File exceeds') 
-              ? 'File exceeds the 25 MB limit.'
-              : 'Storage limit reached. Clear Trash to free up space.',
-            variant: 'destructive',
-          });
-          return; // Stop upload if storage limit exceeded
-        }
-        
-        // For other errors, continue without Supabase upload - IndexedDB is the working copy
-        // User can retry upload later if needed
-        toast({
-          title: 'Backup upload failed',
-          description: 'File saved locally but backup upload failed. You can retry later.',
-          variant: 'destructive',
-        });
-      }
-
       // STEP 4: Check Global Knowledge Store - extract only if not exists
       let extractedData: ExtractedPDFData | null = null;
       if (hasGlobalKnowledge(fileHash)) {
@@ -826,7 +778,7 @@ export const ProjectPage = () => {
       } else {
         // STEP 5: Extract with Gemini
         try {
-          extractedData = await extractPDFInfo(file);
+          extractedData = await extractPDFInfo(file, apiClient);
           saveGlobalKnowledge(fileHash, extractedData);
         } catch (error) {
           // Continue without extracted data - not critical
@@ -870,8 +822,8 @@ export const ProjectPage = () => {
             source: 'ai' as const,
           }));
           
-          if (supabase) {
-            await syncCitationsToBackend(citations, fileHash, supabase);
+          if (apiClient) {
+            await syncCitationsToBackend(citations, fileHash, apiClient);
           }
         } catch (error) {
           // Error syncing citations
@@ -931,12 +883,11 @@ export const ProjectPage = () => {
 
       window.localStorage.setItem(`project-${project.id}-documents`, JSON.stringify(updated));
       
-      // Sync document to Supabase backend (non-blocking, IndexedDB-first)
-      // Pass authenticated client for RLS protection
+      // Sync document metadata to PostgreSQL backend (non-blocking, IndexedDB-first)
       try {
-        if (supabase) {
-          await syncDocumentToBackend(newDocument, supabase);
-        } else {}
+        if (apiClient) {
+          await syncDocumentToBackend({ ...newDocument, size: file.size }, apiClient);
+        }
       } catch (error) {// Continue - IndexedDB is the source of truth
       }
       
@@ -1029,9 +980,9 @@ export const ProjectPage = () => {
       // Update localStorage with all documents (including soft-deleted)
       window.localStorage.setItem(`project-${project.id}-documents`, JSON.stringify(updatedAllDocs));
 
-      // Sync trash state to Supabase backend (non-blocking, IndexedDB-first)
+      // Sync trash state to backend (non-blocking, IndexedDB-first)
       try {
-        await syncDocumentsTrashState(documentIds, deletedAt, trashUntil);
+        await syncDocumentsTrashState(documentIds, deletedAt, trashUntil, apiClient);
       } catch (error) {// Continue - IndexedDB is the source of truth
       }
 
@@ -1086,10 +1037,10 @@ export const ProjectPage = () => {
       // Update localStorage
       window.localStorage.setItem(`project-${project.id}-documents`, JSON.stringify(restoredDocs));
       
-      // Sync restore state to Supabase backend (non-blocking, IndexedDB-first)
+      // Sync restore state to backend (non-blocking, IndexedDB-first)
       // Restore = set deletedAt and trashUntil to null
       try {
-        await syncDocumentsTrashState(documentIds, null, null);
+        await syncDocumentsTrashState(documentIds, null, null, apiClient);
       } catch (error) {// Continue - IndexedDB is the source of truth
       }
       
@@ -1133,15 +1084,8 @@ export const ProjectPage = () => {
     const updated = deleteHighlightFromStorage(user.id, project.id, highlightId);
     setHighlights(updated);
     
-    // Sync to backend (non-blocking, IndexedDB-first)
-    // Get fileHash from the highlight's document
-    const deletedHighlight = highlights.find(h => h.id === highlightId);
-    if (deletedHighlight) {
-      const doc = documents.find(d => d.id === deletedHighlight.pdfId);
-      if (doc?.fileHash) {
-        syncHighlightsToBackend(updated, doc.fileHash).catch((error) => {});
-      }
-    }
+    // Delete from backend (non-blocking, IndexedDB-first)
+    deleteHighlightFromBackend(highlightId, apiClient).catch((error) => {});
   };
 
   const handleHighlightCreate = useCallback((highlightData: Omit<Highlight, 'id' | 'createdAt'>) => {
@@ -1160,9 +1104,9 @@ export const ProjectPage = () => {
     // Get fileHash from the highlight's document
     const doc = documents.find(d => d.id === newHighlight.pdfId);
     if (doc?.fileHash) {
-      syncHighlightsToBackend(updated, doc.fileHash).catch((error) => {});
+      syncHighlightsToBackend(updated, doc.fileHash, apiClient).catch((error) => {});
     }
-  }, [project, user?.id, documents]);
+  }, [project, user?.id, documents, apiClient]);
 
   const handleHighlightClick = useCallback((highlight: Highlight) => {
     // Navigate to the highlight
@@ -1471,7 +1415,7 @@ export const ProjectPage = () => {
                                   format,
                                   content,
                                   source: 'manual',
-                                }, activeDoc.fileHash).catch((error) => {});
+                                }, activeDoc.fileHash, apiClient).catch((error) => {});
                               }
                             }}
                           />

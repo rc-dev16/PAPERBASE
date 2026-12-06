@@ -2,16 +2,39 @@ import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
 import multer from 'multer';
+import { existsSync } from 'fs';
+import { dirname, join } from 'path';
+import { fileURLToPath } from 'url';
 import { GoogleGenerativeAI } from '@google/generative-ai';
+import { initSchema, checkDbHealth } from './db.js';
+import { requireAuth } from './middleware/auth.js';
+import projectsRouter from './routes/projects.js';
+import documentsRouter from './routes/documents.js';
+import notesRouter from './routes/notes.js';
+import highlightsRouter from './routes/highlights.js';
+import citationsRouter from './routes/citations.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = dirname(__filename);
 
 const app = express();
 const PORT = process.env.PORT || 3001;
 
-// Middleware
-app.use(cors());
-app.use(express.json());
+// CORS configuration (restrict in production via ALLOWED_ORIGIN)
+const allowedOrigin = process.env.ALLOWED_ORIGIN;
+app.use(
+  cors(
+    allowedOrigin
+      ? {
+          origin: allowedOrigin.split(',').map((o) => o.trim()),
+          credentials: true,
+        }
+      : undefined
+  )
+);
+app.use(express.json({ limit: '2mb' }));
 
-// Configure multer for file uploads (memory storage)
+// Configure multer for in-memory PDF extraction uploads (no disk persistence)
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: {
@@ -31,19 +54,15 @@ const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
 if (!GEMINI_API_KEY) {
   console.warn('⚠️ GEMINI_API_KEY not found in environment variables');
 }
-
-// Initialize Gemini AI client
 const genAI = GEMINI_API_KEY ? new GoogleGenerativeAI(GEMINI_API_KEY) : null;
 
-// ✅ USE THESE AVAILABLE MODEL NAMES (based on your API key)
 const modelsToTry = [
-  'gemini-2.5-flash',      // Newest, fast, good for extracting text
-  'gemini-2.0-flash',      // Stable 2.0 version
-  'gemini-2.0-flash-exp',  // Experimental but works
-  'gemini-2.5-pro',       // Newest, smarter, better for complex reasoning
+  'gemini-2.5-flash',
+  'gemini-2.0-flash',
+  'gemini-2.0-flash-exp',
+  'gemini-2.5-pro',
 ];
 
-// PDF extraction prompt
 const EXTRACTION_PROMPT = `Extract all metadata and information from this PDF document. Return a JSON object with the following structure:
 
 {
@@ -75,12 +94,25 @@ const EXTRACTION_PROMPT = `Extract all metadata and information from this PDF do
 Extract as much information as possible. If a field is not available, use null. Return ONLY valid JSON, no additional text or markdown.`;
 
 // Health check endpoint
-app.get('/health', (req, res) => {
-  res.json({ status: 'ok', geminiConfigured: !!genAI });
+app.get('/health', async (req, res) => {
+  const db = await checkDbHealth();
+  res.json({
+    status: 'ok',
+    geminiConfigured: !!genAI,
+    dbConfigured: db.configured,
+    dbConnected: db.connected,
+  });
 });
 
-// PDF extraction endpoint
-app.post('/api/extract-pdf', upload.single('pdf'), async (req, res) => {
+// Authenticated PostgreSQL CRUD routes
+app.use('/api/projects', requireAuth, projectsRouter);
+app.use('/api/documents', requireAuth, documentsRouter);
+app.use('/api/notes', requireAuth, notesRouter);
+app.use('/api/highlights', requireAuth, highlightsRouter);
+app.use('/api/citations', requireAuth, citationsRouter);
+
+// Authenticated PDF extraction endpoint (in-memory only, zero disk storage)
+app.post('/api/extract-pdf', requireAuth, upload.single('pdf'), async (req, res) => {
   try {
     if (!genAI) {
       return res.status(500).json({
@@ -94,148 +126,117 @@ app.post('/api/extract-pdf', upload.single('pdf'), async (req, res) => {
 
     console.log(`📄 Processing PDF: ${req.file.originalname} (${req.file.size} bytes)`);
 
-    // Convert PDF buffer to base64 (Standard for Node.js SDK)
     const base64Data = req.file.buffer.toString('base64');
     const mimeType = req.file.mimetype;
 
-    console.log('🤖 Sending request to Gemini API via SDK...');
-    
     let text;
     let lastError = null;
-    
-    try {
-      // Try each model until one works
-      for (const modelName of modelsToTry) {
-        try {
-          console.log(`🔄 Trying model: ${modelName}`);
-          
-          // Get the model
-          const model = genAI.getGenerativeModel({ model: modelName });
 
-          // Call API with PDF and prompt
-          // Format: [PDF part, text prompt]
-          const result = await model.generateContent([
-            {
-              inlineData: {
-                data: base64Data,
-                mimeType: mimeType,
-              },
+    for (const modelName of modelsToTry) {
+      try {
+        console.log(`🔄 Trying model: ${modelName}`);
+        const model = genAI.getGenerativeModel({ model: modelName });
+        const result = await model.generateContent([
+          {
+            inlineData: {
+              data: base64Data,
+              mimeType,
             },
-            EXTRACTION_PROMPT,
-          ]);
+          },
+          EXTRACTION_PROMPT,
+        ]);
 
-          const response = await result.response;
-          text = response.text();
-          
-          console.log(`✅ Successfully used model: ${modelName}`);
-          break; // Success! Exit the loop
-          
-        } catch (modelError) {
-          console.error(`❌ Error with model ${modelName}:`, modelError.message);
-          
-          // Check specifically for Model Not Found
-          if (modelError.message && (
-            modelError.message.includes('404') ||
+        const response = await result.response;
+        text = response.text();
+        console.log(`✅ Successfully used model: ${modelName}`);
+        break;
+      } catch (modelError) {
+        console.error(`❌ Error with model ${modelName}:`, modelError.message);
+        if (
+          modelError.message &&
+          (modelError.message.includes('404') ||
             modelError.message.includes('not found') ||
-            modelError.message.includes('NOT_FOUND')
-          )) {
-            console.warn(`⚠️ Model ${modelName} not found. Trying next model...`);
-            lastError = modelError;
-            continue; // Try next model
-          }
-          
-          // Check for rate limits
-          if (modelError.message && (
+            modelError.message.includes('NOT_FOUND') ||
             modelError.message.includes('429') ||
             modelError.message.includes('quota') ||
-            modelError.message.includes('rate limit')
-          )) {
-            console.warn(`⚠️ Rate limit for ${modelName}. Trying next model...`);
-            lastError = modelError;
-            continue; // Try next model
-          }
-          
-          // For other errors, throw immediately
-          throw modelError;
+            modelError.message.includes('rate limit'))
+        ) {
+          lastError = modelError;
+          continue;
         }
+        throw modelError;
       }
-      
-      // If we get here and text is still undefined, all models failed
-      if (!text) {
-        const finalError = lastError || new Error('All models failed. Please check your API key and quota.');
-        console.error('❌ All models failed:', finalError);
-        throw finalError;
-      }
-      
-    } catch (finalError) {
-      console.error('❌ Gemini API error:', finalError);
-      console.error('Error details:', {
-        message: finalError.message,
-        name: finalError.name,
-        stack: finalError.stack,
-      });
-      
-      // Check if it's an API key or authentication error
-      if (finalError.message && (
-        finalError.message.includes('API_KEY') ||
-        finalError.message.includes('authentication') ||
-        finalError.message.includes('401') ||
-        finalError.message.includes('403')
-      )) {
-        throw new Error(`Gemini API authentication failed. Please check your GEMINI_API_KEY. Error: ${finalError.message}`);
-      }
-      
-      throw new Error(`Gemini API error: ${finalError.message}`);
     }
 
-    console.log('✅ Gemini extraction completed');
-    console.log('📝 Raw response length:', text.length, 'characters');
+    if (!text) {
+      throw lastError || new Error('All models failed. Please check your API key and quota.');
+    }
 
-    // Parse the JSON response
     let extractedData;
     try {
-      // Clean the response - remove markdown code blocks if present
       const cleanedText = text.replace(/```json\n?/g, '').replace(/```\n?/g, '').trim();
       extractedData = JSON.parse(cleanedText);
     } catch (parseError) {
-      console.error('❌ Failed to parse Gemini response:', parseError);
-      console.error('Raw response:', text);
-      return res.status(500).json({
-        error: 'Failed to parse extraction results',
-        rawResponse: text,
-      });
+      console.error('❌ Failed to parse Gemini response:', parseError.message);
+      return res.status(500).json({ error: 'Failed to parse extraction results' });
     }
 
-    // Return the extracted data
     res.json({
       success: true,
       data: extractedData,
       fileName: req.file.originalname,
     });
   } catch (error) {
-    console.error('❌ Error extracting PDF:', error);
-    console.error('Error stack:', error.stack);
-    console.error('Error details:', {
-      name: error.name,
-      message: error.message,
-      code: error.code,
-    });
+    console.error('❌ Error extracting PDF:', error.message);
     res.status(500).json({
       error: 'Failed to extract PDF information',
       message: error.message,
-      details: error.stack,
     });
   }
 });
 
-// Start server
-app.listen(PORT, () => {
-  console.log(`🚀 Server running on http://localhost:${PORT}`);
-  console.log(`📋 Health check: http://localhost:${PORT}/health`);
-  if (!genAI) {
-    console.warn('⚠️  Gemini API not configured. Set GEMINI_API_KEY environment variable.');
-  } else {
-    console.log('✅ Gemini API key configured');
-    console.log('📋 Available models:', modelsToTry.join(', '));
-  }
+// Serve built Vite SPA in production (supports both Docker /app/dist and local ../dist)
+const dockerDistPath = join(__dirname, 'dist');
+const localDistPath = join(__dirname, '..', 'dist');
+const distPath = existsSync(join(dockerDistPath, 'index.html'))
+  ? dockerDistPath
+  : existsSync(join(localDistPath, 'index.html'))
+    ? localDistPath
+    : null;
+
+if (distPath) {
+  app.use(express.static(distPath));
+  app.get('*', (req, res, next) => {
+    if (req.path.startsWith('/api/') || req.path === '/health') {
+      return next();
+    }
+    res.sendFile(join(distPath, 'index.html'));
+  });
+}
+
+// Centralized error handler
+app.use((err, req, res, next) => {
+  console.error('❌ Server error:', err.message);
+  const status = err.statusCode || 500;
+  res.status(status).json({
+    error: status === 503 ? 'Database unavailable' : 'Internal server error',
+    message: err.message,
+  });
 });
+
+// Initialize DB schema then start server
+initSchema()
+  .catch((err) => {
+    console.error('⚠️ Initial schema verification failed (will retry on requests):', err.message);
+  })
+  .finally(() => {
+    app.listen(PORT, () => {
+      console.log(`🚀 Paperbase server running on port ${PORT}`);
+      if (distPath) {
+        console.log(`📦 Serving frontend dist from: ${distPath}`);
+      }
+      if (!genAI) {
+        console.warn('⚠️ Gemini API not configured. Set GEMINI_API_KEY.');
+      }
+    });
+  });

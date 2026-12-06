@@ -1,12 +1,6 @@
-// Utility for extracting PDF metadata using Gemini API
+// Utility for extracting PDF metadata using Gemini API via authenticated Express backend
 
-const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:3001';
-
-// Warn if using localhost in production (likely means VITE_API_URL is not set)
-if (import.meta.env.PROD && API_BASE_URL.includes('localhost')) {
-  console.error('⚠️ VITE_API_URL is not set! Using localhost fallback. Please set VITE_API_URL in Railway environment variables.');
-  console.error('Current API_BASE_URL:', API_BASE_URL);
-}
+import { API_BASE_URL, type ApiClient } from "@/lib/apiClient";
 
 export interface ExtractedPDFData {
   title?: string | null;
@@ -44,36 +38,39 @@ export interface ExtractionResponse {
 
 /**
  * Extract PDF metadata and information using Gemini API
- * @param file - The PDF File object
- * @returns Extracted PDF data
  */
-export const extractPDFInfo = async (file: File): Promise<ExtractedPDFData> => {
-  try {
-    const formData = new FormData();
-    formData.append('pdf', file);
+export const extractPDFInfo = async (
+  file: File,
+  apiClient?: ApiClient | null
+): Promise<ExtractedPDFData> => {
+  const formData = new FormData();
+  formData.append("pdf", file);
 
-    const url = `${API_BASE_URL}/api/extract-pdf`;
-    console.log('📡 Calling API:', url);
+  let result: ExtractionResponse;
 
-    const response = await fetch(url, {
-      method: 'POST',
+  if (apiClient) {
+    result = await apiClient.request<ExtractionResponse>("/api/extract-pdf", {
+      method: "POST",
+      body: formData,
+    });
+  } else {
+    const response = await fetch(`${API_BASE_URL}/api/extract-pdf`, {
+      method: "POST",
       body: formData,
     });
 
     if (!response.ok) {
-      const errorData = await response.json().catch(() => ({ error: 'Unknown error' }));
-      const errorMessage = errorData.error || errorData.message || `HTTP error! status: ${response.status}`;
-      console.error('❌ API Error:', errorMessage, 'URL:', url);
-      throw new Error(errorMessage);
+      const errorData = await response.json().catch(() => ({ error: "Unknown error" }));
+      throw new Error(errorData.error || errorData.message || `HTTP error! status: ${response.status}`);
     }
-
-    const result: ExtractionResponse = await response.json();
-
-    if (!result.success || !result.data) {
-      throw new Error(result.error || 'Extraction failed');
-    }return result.data;
-  } catch (error) {throw error;
+    result = (await response.json()) as ExtractionResponse;
   }
+
+  if (!result.success || !result.data) {
+    throw new Error(result.error || "Extraction failed");
+  }
+
+  return result.data;
 };
 
 /**
@@ -83,9 +80,8 @@ export const checkExtractionAPI = async (): Promise<boolean> => {
   try {
     const response = await fetch(`${API_BASE_URL}/health`);
     const data = await response.json();
-    return data.status === 'ok' && data.geminiConfigured === true;
-  } catch (error) {return false;
+    return data.status === "ok" && data.geminiConfigured === true;
+  } catch {
+    return false;
   }
 };
-
-

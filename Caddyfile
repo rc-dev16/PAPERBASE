@@ -1,0 +1,10 @@
+# Reference snippet — APPEND this block to /root/mentor-connect/Caddyfile on your VPS
+# (Do NOT run a second Caddy container on ports 80/443; mentor-connect-caddy-1 owns them.)
+
+paperbase-hub.duckdns.org {
+    encode gzip zstd
+    request_body {
+        max_size 55MB
+    }
+    reverse_proxy paperbase-app:3001
+}

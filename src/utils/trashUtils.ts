@@ -178,23 +178,20 @@ export const hardDeleteDocument = async (
   }
 };
 
+import type { ApiClient } from "@/lib/apiClient";
+
 /**
  * Cleanup expired trash documents (opportunistic cleanup with backend)
  * Updates localStorage and returns number of documents cleaned up
- * 
- * This function now includes backend cleanup:
- * - Deletes files from Supabase Storage (if unreferenced)
- * - Deletes file rows from backend
- * - Deletes document rows from backend
  */
 export const cleanupExpiredTrash = async (
   allDocuments: TrashableDocument[],
   userId: string | undefined,
-  projectId: string
+  projectId: string,
+  apiClient?: ApiClient | null
 ): Promise<number> => {
-  // Import the enhanced cleanup function
   const { cleanupExpiredTrashWithBackend } = await import("./trashCleanup");
-  return cleanupExpiredTrashWithBackend(allDocuments, userId, projectId);
+  return cleanupExpiredTrashWithBackend(allDocuments, userId, projectId, apiClient);
 };
 
 /**
