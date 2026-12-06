@@ -18,8 +18,9 @@ fi
 echo "🐳 Building and starting paperbase-db & paperbase-app..."
 docker compose up -d --build --remove-orphans
 
-echo "🧹 Cleaning dangling Docker images..."
+echo "🧹 Cleaning dangling Docker images & old build cache..."
 docker image prune -f
+docker builder prune -f --filter "until=168h" >/dev/null 2>&1 || true
 
 echo "🩺 Waiting for paperbase-app health check..."
 for i in $(seq 1 15); do

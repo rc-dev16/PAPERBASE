@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { Document, Page, pdfjs } from 'react-pdf';
+import pdfWorkerSrc from 'react-pdf/node_modules/pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { FileText, ChevronLeft, ChevronRight, ZoomIn, ZoomOut, Maximize2, Highlighter, StickyNote } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useUser } from '@clerk/clerk-react';
@@ -10,11 +11,10 @@ import type { Note, NotePosition } from '@/types/note';
 import 'react-pdf/dist/esm/Page/AnnotationLayer.css';
 import 'react-pdf/dist/esm/Page/TextLayer.css';
 
-// Set up PDF.js worker
+// Set up local PDF.js worker matching react-pdf's bundled pdfjs-dist version (no external CDN)
 if (typeof window !== 'undefined') {
-  // Use CDN for worker - more reliable than trying to bundle it
-  const pdfjsVersion = pdfjs.version || '4.0.379';
-  pdfjs.GlobalWorkerOptions.workerSrc = `https://unpkg.com/pdfjs-dist@${pdfjsVersion}/build/pdf.worker.min.mjs`;}
+  pdfjs.GlobalWorkerOptions.workerSrc = pdfWorkerSrc;
+}
 
 interface PDFViewerProps {
   title?: string;

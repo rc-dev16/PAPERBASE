@@ -1,6 +1,8 @@
 import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
+import helmet from 'helmet';
+import rateLimit from 'express-rate-limit';
 import multer from 'multer';
 import { existsSync } from 'fs';
 import { dirname, join } from 'path';
@@ -18,7 +20,48 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 
 const app = express();
+app.set('trust proxy', 1);
 const PORT = process.env.PORT || 3001;
+const isProduction = process.env.NODE_ENV === 'production';
+
+// Security headers + CSP tailored for Clerk, Google Fonts, and local PDF.js worker
+app.use(
+  helmet({
+    contentSecurityPolicy: {
+      directives: {
+        defaultSrc: ["'self'"],
+        scriptSrc: [
+          "'self'",
+          "'unsafe-inline'",
+          'https://*.clerk.accounts.dev',
+          'https://clerk.com',
+          'https://challenges.cloudflare.com',
+        ],
+        styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
+        fontSrc: ["'self'", 'data:', 'https://fonts.gstatic.com'],
+        imgSrc: ["'self'", 'data:', 'blob:', 'https://img.clerk.com', 'https://*.clerk.accounts.dev'],
+        connectSrc: [
+          "'self'",
+          'blob:',
+          'data:',
+          'https://*.clerk.accounts.dev',
+          'https://clerk.com',
+          'https://clerk-telemetry.com',
+        ],
+        workerSrc: ["'self'", 'blob:'],
+        frameSrc: [
+          "'self'",
+          'blob:',
+          'https://*.clerk.accounts.dev',
+          'https://challenges.cloudflare.com',
+        ],
+        objectSrc: ["'none'"],
+        baseUri: ["'self'"],
+      },
+    },
+    crossOriginEmbedderPolicy: false,
+  })
+);
 
 // CORS configuration (restrict in production via ALLOWED_ORIGIN)
 const allowedOrigin = process.env.ALLOWED_ORIGIN;
@@ -32,7 +75,27 @@ app.use(
       : undefined
   )
 );
-app.use(express.json({ limit: '2mb' }));
+app.use(express.json({ limit: '1mb' }));
+
+// Rate limiters
+const apiLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 300,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many requests, please try again later.' },
+});
+
+const extractLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 20,
+  keyGenerator: (req) => req.userId || req.ip,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'PDF extraction rate limit exceeded. Please wait before trying again.' },
+});
+
+app.use('/api', apiLimiter);
 
 // Configure multer for in-memory PDF extraction uploads (no disk persistence)
 const upload = multer({
@@ -44,7 +107,9 @@ const upload = multer({
     if (file.mimetype === 'application/pdf') {
       cb(null, true);
     } else {
-      cb(new Error('Only PDF files are allowed'), false);
+      const err = new Error('Only PDF files are allowed');
+      err.statusCode = 400;
+      cb(err, false);
     }
   },
 });
@@ -112,11 +177,11 @@ app.use('/api/highlights', requireAuth, highlightsRouter);
 app.use('/api/citations', requireAuth, citationsRouter);
 
 // Authenticated PDF extraction endpoint (in-memory only, zero disk storage)
-app.post('/api/extract-pdf', requireAuth, upload.single('pdf'), async (req, res) => {
+app.post('/api/extract-pdf', requireAuth, extractLimiter, upload.single('pdf'), async (req, res) => {
   try {
     if (!genAI) {
       return res.status(500).json({
-        error: 'Gemini API not configured. Please set GEMINI_API_KEY environment variable.',
+        error: 'PDF extraction service is not configured.',
       });
     }
 
@@ -124,10 +189,20 @@ app.post('/api/extract-pdf', requireAuth, upload.single('pdf'), async (req, res)
       return res.status(400).json({ error: 'No PDF file provided' });
     }
 
+    // Verify PDF magic bytes (%PDF-) rather than trusting client Content-Type header alone
+    const hasPdfSignature =
+      req.file.buffer &&
+      req.file.buffer.length >= 5 &&
+      req.file.buffer.subarray(0, 5).toString('ascii') === '%PDF-';
+
+    if (!hasPdfSignature) {
+      return res.status(400).json({ error: 'Invalid PDF file signature' });
+    }
+
     console.log(`📄 Processing PDF: ${req.file.originalname} (${req.file.size} bytes)`);
 
     const base64Data = req.file.buffer.toString('base64');
-    const mimeType = req.file.mimetype;
+    const mimeType = 'application/pdf';
 
     let text;
     let lastError = null;
@@ -169,7 +244,7 @@ app.post('/api/extract-pdf', requireAuth, upload.single('pdf'), async (req, res)
     }
 
     if (!text) {
-      throw lastError || new Error('All models failed. Please check your API key and quota.');
+      throw lastError || new Error('All Gemini models failed.');
     }
 
     let extractedData;
@@ -190,7 +265,7 @@ app.post('/api/extract-pdf', requireAuth, upload.single('pdf'), async (req, res)
     console.error('❌ Error extracting PDF:', error.message);
     res.status(500).json({
       error: 'Failed to extract PDF information',
-      message: error.message,
+      ...(isProduction ? {} : { message: error.message }),
     });
   }
 });
@@ -214,13 +289,21 @@ if (distPath) {
   });
 }
 
-// Centralized error handler
+// Centralized error handler (sanitized in production)
 app.use((err, req, res, next) => {
   console.error('❌ Server error:', err.message);
+  if (err.code === 'LIMIT_FILE_SIZE') {
+    return res.status(400).json({ error: 'PDF exceeds the 50 MB size limit' });
+  }
   const status = err.statusCode || 500;
   res.status(status).json({
-    error: status === 503 ? 'Database unavailable' : 'Internal server error',
-    message: err.message,
+    error:
+      status === 503
+        ? 'Database unavailable'
+        : status < 500
+          ? err.message
+          : 'Internal server error',
+    ...(isProduction || status < 500 ? {} : { message: err.message }),
   });
 });
 
