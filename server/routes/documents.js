@@ -16,6 +16,51 @@ async function userOwnsProject(client, projectId, userId) {
 }
 
 /**
+ * Remove user-scoped R2 objects and metadata rows when no remaining documents
+ * owned by `userId` reference the hash across any of their projects/folders.
+ */
+export async function cleanupUnreferencedUserFiles(client, userId, fileHashes) {
+  const uniqueHashes = [...new Set((fileHashes || []).filter(Boolean))];
+  for (const fileHash of uniqueHashes) {
+    const { rows: userFileRows } = await client.query(
+      `SELECT storage_url
+       FROM user_files
+       WHERE user_id = $1 AND file_hash = $2
+       FOR UPDATE`,
+      [userId, fileHash]
+    );
+    const storageUrl = userFileRows[0]?.storage_url || '';
+
+    const { rows: userRefRows } = await client.query(
+      `SELECT COUNT(*)::int AS active_count
+       FROM documents d
+       INNER JOIN projects p ON p.id = d.project_id
+       WHERE d.file_hash = $1 AND p.user_id = $2`,
+      [fileHash, userId]
+    );
+
+    if ((userRefRows[0]?.active_count ?? 1) === 0) {
+      if (storageUrl.startsWith('r2:') && isR2Configured()) {
+        await deleteR2Object(userId, fileHash, storageUrl);
+      }
+      await client.query(
+        `DELETE FROM user_files WHERE user_id = $1 AND file_hash = $2`,
+        [userId, fileHash]
+      );
+    }
+
+    // Clean global files FK table row only if no user anywhere still references this hash
+    const { rows: globalRefRows } = await client.query(
+      `SELECT COUNT(*)::int AS total_count FROM documents WHERE file_hash = $1`,
+      [fileHash]
+    );
+    if ((globalRefRows[0]?.total_count ?? 1) === 0) {
+      await client.query(`DELETE FROM files WHERE file_hash = $1`, [fileHash]);
+    }
+  }
+}
+
+/**
  * GET /api/documents/project/:projectId — Load all documents for a user's project.
  */
 router.get('/project/:projectId', async (req, res, next) => {
@@ -23,10 +68,10 @@ router.get('/project/:projectId', async (req, res, next) => {
     const { rows } = await query(
       `SELECT d.id, d.project_id, d.file_hash, d.title, d.file_name, d.file_type,
               d.version, d.deleted_at, d.trash_until, d.created_at,
-              f.storage_url
+              COALESCE(uf.storage_url, 'local-indexeddb') AS storage_url
        FROM documents d
        INNER JOIN projects p ON p.id = d.project_id
-       LEFT JOIN files f ON f.file_hash = d.file_hash
+       LEFT JOIN user_files uf ON uf.user_id = p.user_id AND uf.file_hash = d.file_hash
        WHERE d.project_id = $1 AND p.user_id = $2
        ORDER BY d.created_at DESC`,
       [req.params.projectId, req.userId]
@@ -69,12 +114,18 @@ router.put('/', async (req, res, next) => {
           continue;
         }
 
-        // Ensure files metadata row exists for foreign key integrity (browser IndexedDB holds actual binary)
+        // Ensure files FK metadata row and user-scoped user_files row exist
         await client.query(
           `INSERT INTO files (file_hash, file_type, size, storage_url)
            VALUES ($1, $2, $3, 'local-indexeddb')
            ON CONFLICT (file_hash) DO NOTHING`,
           [String(item.file_hash), String(item.file_type), Number(item.size || 0)]
+        );
+        await client.query(
+          `INSERT INTO user_files (user_id, file_hash, file_type, size, storage_url)
+           VALUES ($1, $2, $3, $4, 'local-indexeddb')
+           ON CONFLICT (user_id, file_hash) DO NOTHING`,
+          [req.userId, String(item.file_hash), String(item.file_type), Number(item.size || 0)]
         );
 
         const result = await client.query(
@@ -153,7 +204,7 @@ router.patch('/trash', async (req, res, next) => {
 });
 
 /**
- * DELETE /api/documents/:id — Hard delete a document and clean up unreferenced files & R2 object.
+ * DELETE /api/documents/:id — Hard delete a document and clean up unreferenced user_files & R2 object.
  */
 router.delete('/:id', async (req, res, next) => {
   try {
@@ -170,25 +221,7 @@ router.delete('/:id', async (req, res, next) => {
 
       if (rows.length === 0) return { deleted: false };
 
-      const fileHash = rows[0].file_hash;
-      const { rows: fileRows } = await client.query(
-        `SELECT storage_url FROM files WHERE file_hash = $1 FOR UPDATE`,
-        [fileHash]
-      );
-      const storageUrl = fileRows[0]?.storage_url || '';
-
-      const { rows: refRows } = await client.query(
-        `SELECT COUNT(*)::int AS active_count FROM documents WHERE file_hash = $1`,
-        [fileHash]
-      );
-
-      if ((refRows[0]?.active_count ?? 1) === 0) {
-        if (storageUrl.startsWith('r2:') && isR2Configured()) {
-          await deleteR2Object(fileHash);
-        }
-        await client.query(`DELETE FROM files WHERE file_hash = $1`, [fileHash]);
-      }
-
+      await cleanupUnreferencedUserFiles(client, req.userId, [rows[0].file_hash]);
       return { deleted: true };
     });
 

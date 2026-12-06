@@ -14,7 +14,7 @@
 **Top 3 most important flows:**
 
 1. **Project Creation & Document Upload Flow**
-   - User creates a project → Selects PDF → System computes SHA-256 hash → Saves PDF locally to IndexedDB (`globalFileStore`) → Requests a 60s SigV4 presigned `PUT` URL from `/api/files/presign-upload` → Uploads PDF directly from browser to **Cloudflare R2** (`files/{hash}.pdf`) → Confirms `%PDF-` signature via `/api/files/confirm` → Sends PDF in-memory to `POST /api/extract-pdf` → Gemini extracts metadata → Generates citations → Syncs document metadata and citations to PostgreSQL
+   - User creates a project → Selects PDF → System computes SHA-256 hash → Saves PDF locally to IndexedDB (`globalFileStore`) → Requests a 60s SigV4 presigned `PUT` URL from `/api/files/presign-upload` → Uploads PDF directly from browser to **Cloudflare R2** (`users/{userId}/{hash}.pdf`) → Confirms `%PDF-` signature via `/api/files/confirm` → Sends PDF in-memory to `POST /api/extract-pdf` → Gemini extracts metadata → Generates citations → Syncs document metadata and citations to PostgreSQL
 
 2. **Document Reading, Recovery & Annotation Flow**
    - User selects document → PDF loads from browser IndexedDB (`paperbase-global-files`) → If missing locally (e.g., new device/Incognito), fetches a 60s signed `GET` URL from `/api/files/{hash}/presign-download` and caches the R2 download in IndexedDB → User highlights text and creates notes → System saves to `localStorage` and syncs to PostgreSQL
@@ -78,15 +78,16 @@ flowchart LR
 ### Database
 **DB:** PostgreSQL 16 (self-hosted `postgres:16-alpine`)
 
-**Schema file:** `server/migrations/001_init.sql` (6 tables)
+**Schema files:** `server/migrations/001_init.sql` & `002_user_files.sql` (7 tables)
 
 **Tables:**
 1. `projects` (`id`, `user_id`, `name`, `description`, `created_at`, `last_accessed`)
-2. `files` (`file_hash`, `file_type`, `size`, `storage_url`, `created_at`) — metadata & deduplication tracking (`storage_url = 'r2:files/{hash}.pdf'` after R2 confirm, or `'local-indexeddb'` while local-only)
-3. `documents` (`id`, `project_id`, `file_hash`, `title`, `file_name`, `file_type`, `version`, `deleted_at`, `trash_until`, `created_at`)
-4. `notes` (`id`, `document_id`, `highlight_id`, `content`, `created_at`, `updated_at`)
-5. `highlights` (`id`, `document_id`, `file_hash`, `page_number`, `text`, `rects`, `color`, `created_at`)
-6. `citations` (`id`, `file_hash`, `format`, `content`, `source`, `created_at`, `updated_at`)
+2. `files` (`file_hash`, `file_type`, `size`, `storage_url`, `created_at`) — global FK integrity table
+3. `user_files` (`user_id`, `file_hash`, `file_type`, `size`, `storage_url`, `created_at`) — per-user R2 ownership & cross-folder deduplication (`r2:users/{userId}/{hash}.pdf` or `'local-indexeddb'`)
+4. `documents` (`id`, `project_id`, `file_hash`, `title`, `file_name`, `file_type`, `version`, `deleted_at`, `trash_until`, `created_at`)
+5. `notes` (`id`, `document_id`, `highlight_id`, `content`, `created_at`, `updated_at`)
+6. `highlights` (`id`, `document_id`, `file_hash`, `page_number`, `text`, `rects`, `color`, `created_at`)
+7. `citations` (`id`, `file_hash`, `format`, `content`, `source`, `created_at`, `updated_at`)
 
 **Relationships:**
 - `documents.project_id` → `projects.id` (FK, `ON DELETE CASCADE`)
@@ -96,7 +97,7 @@ flowchart LR
 
 **PDF Binary Storage:**
 - **Primary cache:** Browser-local **IndexedDB** (`paperbase-global-files`) keyed by SHA-256 `fileHash`
-- **Cloud backup:** Private **Cloudflare R2** bucket (`paperbase-files`, key `files/{fileHash}.pdf`, `9.5 GB` cap) accessed via 60s SigV4 presigned URLs (0 bytes stored on VPS disk)
+- **Cloud backup:** Private **Cloudflare R2** bucket (`paperbase-files`, key `users/{userId}/{fileHash}.pdf` — deduplicated across a user's folders and isolated per user, `9.5 GB` cap) accessed via 60s SigV4 presigned URLs (0 bytes stored on VPS disk)
 
 ---
 
@@ -138,7 +139,7 @@ flowchart LR
 | Metric | Value |
 |---|---|
 | **User Roles** | 1 (per-user data isolation) |
-| **Database Tables** | 6 (`projects`, `files`, `documents`, `notes`, `highlights`, `citations`) |
+| **Database Tables** | 7 (`projects`, `files`, `user_files`, `documents`, `notes`, `highlights`, `citations`) |
 | **API Endpoints** | 19 (1 health + 13 DB CRUD + 4 R2 presign/usage + 1 AI extraction) |
 | **Citation Formats** | 4 (APA, IEEE, MLA, BibTeX) |
 | **Storage Layers** | 3 (IndexedDB/localStorage primary, PostgreSQL 16 metadata, Cloudflare R2 PDF binaries) |

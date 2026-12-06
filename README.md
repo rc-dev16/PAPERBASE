@@ -168,7 +168,7 @@ sequenceDiagram
     Browser->>R2: Direct PUT PDF bytes
     Browser->>API: POST /api/files/confirm
     API->>R2: HeadObject + 5-byte %PDF- check
-    API->>PG: Store storage_url = r2:files/{hash}.pdf
+    API->>PG: Store storage_url = r2:users/{userId}/{hash}.pdf
   end
   Browser->>API: POST /api/extract-pdf (cache miss)
   API->>Gemini: Extract bibliographic metadata
@@ -251,8 +251,8 @@ flowchart LR
 ### Server & Cloud (PostgreSQL 16 + Cloudflare R2)
 
 - **PostgreSQL (`paperbase-db`)** → durable backup & cross-device metadata recovery for `projects`, `files`, `documents`, `notes`, `highlights`, and `citations`
-- **Cloudflare R2 (`paperbase-files`)** → private S3-compatible PDF binary backup (`files/{fileHash}.pdf`) accessed via 60-second SigV4 presigned URLs (`9.5 GB` cap enforced below the `10 GB` free tier)
-- Schema version-controlled in `server/migrations/001_init.sql` (applied automatically on server startup)
+- **Cloudflare R2 (`paperbase-files`)** → private S3-compatible PDF binary backup (`users/{userId}/{fileHash}.pdf`, deduplicated across a user's folders and isolated between users) accessed via 60-second SigV4 presigned URLs (`9.5 GB` cap enforced below the `10 GB` free tier)
+- Schema version-controlled in `server/migrations/001_init.sql` and `002_user_files.sql` (applied automatically on server startup)
 
 ## ⚙️ Environment Variables
 
@@ -300,7 +300,8 @@ paperbase-research-hub-main/
 │   ├── middleware/
 │   │   └── auth.js            # Clerk JWT verification middleware
 │   ├── migrations/
-│   │   └── 001_init.sql       # PostgreSQL 16 schema
+│   │   ├── 001_init.sql       # Core PostgreSQL 16 schema
+│   │   └── 002_user_files.sql # Per-user R2 ownership & deduplication table
 │   ├── routes/                # Modular routers (projects, documents, notes, highlights, citations, files)
 │   └── Dockerfile             # Non-root production container (Express + built dist/)
 │

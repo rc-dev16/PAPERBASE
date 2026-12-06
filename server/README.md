@@ -30,7 +30,7 @@ Node.js 20 Express service for Paperbase Research Hub. It handles:
    ```
 
 3. **Database schema:**
-   On startup, `server/db.js` automatically runs `server/migrations/001_init.sql` idempotently to ensure all 6 tables (`projects`, `files`, `documents`, `notes`, `highlights`, `citations`) and indexes exist.
+   On startup, `server/db.js` automatically runs all sorted SQL files in `server/migrations/` (`001_init.sql`, `002_user_files.sql`) idempotently to ensure all 7 tables (`projects`, `files`, `user_files`, `documents`, `notes`, `highlights`, `citations`) and indexes exist, and `migrateLegacyR2Objects()` migrates any legacy `files/{hash}.pdf` objects into `users/{userId}/{hash}.pdf`.
 
 ## Running the Server
 
@@ -73,7 +73,7 @@ All `/api/*` endpoints require `Authorization: Bearer <clerk_session_token>`.
 ### Cloudflare R2 Storage (`/api/files`)
 - `GET /api/files/usage` — Returns user R2 usage and configured cap (`9.5 GB`)
 - `POST /api/files/presign-upload` — Checks dedup + quota and mints 60s SigV4 `PUT` URL locked to `ContentLength` + `ChecksumSHA256`
-- `POST /api/files/confirm` — Verifies `HeadObject` + 5-byte `%PDF-` signature before saving `r2:files/{hash}.pdf`
+- `POST /api/files/confirm` — Verifies `HeadObject` + 5-byte `%PDF-` signature before saving `r2:users/{userId}/{hash}.pdf` in `user_files`
 - `GET /api/files/:fileHash/presign-download` — Verifies ownership and returns 60s `GET` URL forcing `application/pdf` attachment headers
 
 ### Extract PDF Information

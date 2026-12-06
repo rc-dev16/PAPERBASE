@@ -139,7 +139,7 @@ flowchart LR
 | **PDF** | `react-pdf` + bundled `pdfjs-dist` worker | `^9.2.1` (uses bundled `4.8.69` worker, no external CDN) |
 | **Auth** | Clerk (`@clerk/clerk-react` + `@clerk/backend`) | `^5.59.0` / `^1.31.0` |
 | **Backend & Static Host** | Express (`server/index.js`) | `^4.21.1` (serves both `/api/*` and `dist/`) |
-| **Database** | PostgreSQL 16 (`postgres:16-alpine`) + `pg` | `pg` `^8.13.1`, schema in `server/migrations/001_init.sql` |
+| **Database** | PostgreSQL 16 (`postgres:16-alpine`) + `pg` | `pg` `^8.13.1`, schema in `server/migrations/001_init.sql` & `002_user_files.sql` |
 | **Object Storage** | Cloudflare R2 (`@aws-sdk/client-s3` + `s3-request-presigner`) | Private bucket `paperbase-files`, `9.5 GB` cap, SigV4 presigned URLs |
 | **Security** | `helmet` + `express-rate-limit` | `helmet` `^8.0.0`, `express-rate-limit` `^7.5.0` |
 | **AI service** | `@google/generative-ai` | `^0.21.0` |
@@ -178,7 +178,7 @@ flowchart LR
 |--------|-----------|
 | **Offline-first (IndexedDB + `localStorage`)** | Research reading must feel native. Sync failures never block highlighting, notes, or navigation. |
 | **Clerk** | Hosted auth (Sign-in / Sign-up UI, session tokens) verified server-side via `@clerk/backend`. |
-| **Self-hosted PostgreSQL 16 + Express API** | Eliminates external BaaS limits and cost, puts schema/authorization in version control (`server/migrations/001_init.sql`), and fits comfortably inside ~100 MiB RAM. |
+| **Self-hosted PostgreSQL 16 + Express API** | Eliminates external BaaS limits and cost, puts schema/authorization in version control (`server/migrations/`), and fits comfortably inside ~100 MiB RAM. |
 | **Unified `paperbase-app` container** | Serving `dist/` and `/api/*` from one Node 20 Express container eliminates a separate frontend Node process and avoids cross-origin CORS complexity under one DuckDNS domain. |
 | **Shared Caddy reverse proxy** | Reuses the VPS's existing `mentor-connect-caddy-1` via external Docker network `webproxy`, avoiding port `80`/`443` conflicts. |
 | **GitHub Actions build offloading** | Compiling Vite/TypeScript on GitHub's runner prevents CPU/RAM spikes on the shared 1-core VPS. |
@@ -459,7 +459,7 @@ sequenceDiagram
 | `GET` / `PUT` | `/api/citations/*` | Clerk JWT | Load or upsert file-scoped citations |
 | `GET` | `/api/files/usage` | Clerk JWT | User's R2 storage usage + configured cap (`9.5 GB`) |
 | `POST` | `/api/files/presign-upload` | Clerk JWT | Dedup/quota check + 60s SigV4 `PUT` URL locked to size & SHA-256 |
-| `POST` | `/api/files/confirm` | Clerk JWT | `HeadObject` + 5-byte `%PDF-` verification + save `r2:files/{hash}.pdf` |
+| `POST` | `/api/files/confirm` | Clerk JWT | `HeadObject` + 5-byte `%PDF-` verification + save `r2:users/{userId}/{hash}.pdf` in `user_files` |
 | `GET` | `/api/files/:fileHash/presign-download` | Clerk JWT | Ownership check + 60s `GET` URL forcing `application/pdf` attachment |
 | `POST` | `/api/extract-pdf` | Clerk JWT | Multipart PDF (`%PDF-` verified, 50 MB max, 20 req/15m) → Gemini JSON |
 
@@ -477,12 +477,13 @@ sequenceDiagram
 
 ### 9.1 Entity-relationship diagram
 
-> Schema is version-controlled in `server/migrations/001_init.sql` and applied idempotently on server startup by `server/db.js`.
+> Schema is version-controlled in `server/migrations/001_init.sql` and `002_user_files.sql` and applied idempotently on server startup by `server/db.js`.
 
 ```mermaid
 erDiagram
   projects ||--o{ documents : contains
   files ||--o{ documents : content_addressed
+  user_files ||--o{ documents : user_scoped_r2
   documents ||--o{ notes : has
   documents ||--o{ highlights : has
 
@@ -509,6 +510,15 @@ erDiagram
   }
 
   files {
+    text file_hash PK
+    text file_type
+    bigint size
+    text storage_url
+    timestamptz created_at
+  }
+
+  user_files {
+    text user_id PK
     text file_hash PK
     text file_type
     bigint size
@@ -553,7 +563,8 @@ erDiagram
 |-------|----------------|-----------|
 | `projects` | User research folders | `projectSync.ts` → `/api/projects` |
 | `documents` | Project membership of hashed PDFs + trash fields | `documentSync.ts` → `/api/documents` |
-| `files` | Global content-hash metadata (`storage_url = 'r2:files/{hash}.pdf'` after R2 confirm, or `'local-indexeddb'` locally) | `documents.js` & `files.js` |
+| `files` | Global FK integrity table for document hashes | `documents.js` & `files.js` |
+| `user_files` | Per-user R2 ownership & cross-folder dedup (`r2:users/{userId}/{hash}.pdf` or `'local-indexeddb'`) | `files.js`, `documents.js`, `projects.js` |
 | `notes` | Annotation text (document / highlight scoped) | `noteSync.ts` → `/api/notes` |
 | `highlights` | Selection geometry + color | `highlightSync.ts` → `/api/highlights` |
 | `citations` | Format-specific citation strings keyed by hash | `citationSync.ts` → `/api/citations` |
@@ -651,13 +662,13 @@ sequenceDiagram
   end
 
   P->>API: POST /api/files/presign-upload {fileHash, size}
-  API->>PG: Check r2:* dedup & global cap <= 9.5 GB
-  alt Not yet in R2
-    API-->>P: 60s SigV4 PUT URL (ContentLength + ChecksumSHA256)
-    P->>R2: PUT uploadUrl (direct browser → R2)
+  API->>PG: Check user_files (user_id, file_hash) dedup & global cap <= 9.5 GB
+  alt Not yet in user's R2 prefix
+    API-->>P: 60s SigV4 PUT URL (users/{userId}/{hash}.pdf, ContentLength + SHA256)
+    P->>R2: PUT uploadUrl (direct browser -> R2)
     P->>API: POST /api/files/confirm {fileHash}
     API->>R2: HeadObject + 5-byte Range GET (%PDF- check)
-    API->>PG: UPSERT files (storage_url = "r2:files/{hash}.pdf")
+    API->>PG: UPSERT user_files (storage_url = "r2:users/{userId}/{hash}.pdf")
   end
 
   alt Knowledge cache miss
@@ -857,7 +868,7 @@ flowchart LR
 | App shell & routes | `src/App.tsx` |
 | Auth API client | `src/hooks/useApiClient.ts`, `src/lib/apiClient.ts` |
 | Unified Express server | `server/index.js`, `server/db.js`, `server/r2.js`, `server/middleware/auth.js` |
-| PostgreSQL schema | `server/migrations/001_init.sql` |
+| PostgreSQL schema | `server/migrations/001_init.sql`, `server/migrations/002_user_files.sql` |
 | Express CRUD & R2 routes | `server/routes/{projects,documents,notes,highlights,citations,files}.js` |
 | Workspace & Dashboard | `src/pages/ProjectPage.tsx`, `src/pages/DashboardPage.tsx` |
 | Sync & reconciliation | `src/utils/{project,document,note,highlight,citation}Sync.ts`, `backgroundSync.ts` |

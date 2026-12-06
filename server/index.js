@@ -8,8 +8,8 @@ import { existsSync } from 'fs';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenerativeAI } from '@google/generative-ai';
-import { initSchema, checkDbHealth } from './db.js';
-import { isR2Configured } from './r2.js';
+import { initSchema, checkDbHealth, query } from './db.js';
+import { isR2Configured, migrateLegacyR2Objects } from './r2.js';
 import { requireAuth } from './middleware/auth.js';
 import projectsRouter from './routes/projects.js';
 import documentsRouter from './routes/documents.js';
@@ -321,10 +321,11 @@ app.use((err, req, res, next) => {
   });
 });
 
-// Initialize DB schema then start server
+// Initialize DB schema & migrate any legacy R2 keys, then start server
 initSchema()
+  .then(() => migrateLegacyR2Objects(query))
   .catch((err) => {
-    console.error('⚠️ Initial schema verification failed (will retry on requests):', err.message);
+    console.error('⚠️ Initial schema/R2 verification failed (will retry on requests):', err.message);
   })
   .finally(() => {
     app.listen(PORT, () => {

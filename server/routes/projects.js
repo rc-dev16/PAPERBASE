@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { query, withTransaction } from '../db.js';
+import { cleanupUnreferencedUserFiles } from './documents.js';
 
 const router = Router();
 
@@ -86,15 +87,33 @@ router.patch('/:id/access', async (req, res, next) => {
 });
 
 /**
- * DELETE /api/projects/:id — Delete a project owned by authenticated user.
+ * DELETE /api/projects/:id — Delete a project and clean up any user-unreferenced R2 objects.
  */
 router.delete('/:id', async (req, res, next) => {
   try {
-    const result = await query(
-      `DELETE FROM projects WHERE id = $1 AND user_id = $2`,
-      [req.params.id, req.userId]
-    );
-    res.json({ success: result.rowCount > 0 });
+    const deleted = await withTransaction(async (client) => {
+      const { rows: docRows } = await client.query(
+        `SELECT DISTINCT d.file_hash
+         FROM documents d
+         INNER JOIN projects p ON p.id = d.project_id
+         WHERE p.id = $1 AND p.user_id = $2`,
+        [req.params.id, req.userId]
+      );
+
+      const result = await client.query(
+        `DELETE FROM projects WHERE id = $1 AND user_id = $2`,
+        [req.params.id, req.userId]
+      );
+      if (result.rowCount === 0) return false;
+
+      await cleanupUnreferencedUserFiles(
+        client,
+        req.userId,
+        docRows.map((r) => r.file_hash)
+      );
+      return true;
+    });
+    res.json({ success: deleted });
   } catch (err) {
     next(err);
   }

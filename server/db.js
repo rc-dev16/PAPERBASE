@@ -1,4 +1,4 @@
-import { readFileSync } from 'fs';
+import { readdirSync, readFileSync } from 'fs';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import pg from 'pg';
@@ -26,7 +26,7 @@ if (pool) {
 }
 
 /**
- * Initialize database schema idempotently from server/migrations/001_init.sql.
+ * Initialize database schema idempotently from sorted SQL files in server/migrations/.
  */
 export async function initSchema() {
   if (!pool) {
@@ -34,10 +34,16 @@ export async function initSchema() {
     return;
   }
 
-  const migrationPath = join(__dirname, 'migrations', '001_init.sql');
-  const sql = readFileSync(migrationPath, 'utf8');
-  await pool.query(sql);
-  console.log('✅ PostgreSQL schema verified');
+  const migrationsDir = join(__dirname, 'migrations');
+  const files = readdirSync(migrationsDir)
+    .filter((name) => name.endsWith('.sql'))
+    .sort();
+
+  for (const file of files) {
+    const sql = readFileSync(join(migrationsDir, file), 'utf8');
+    await pool.query(sql);
+  }
+  console.log(`✅ PostgreSQL schema verified (${files.join(', ')})`);
 }
 
 /**

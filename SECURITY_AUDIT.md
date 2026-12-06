@@ -22,10 +22,11 @@ Paperbase was audited across frontend code, Express API routes, Docker/CI/CD con
 - **Rate Limiting (`express-rate-limit`):** `300 req / 15 min` on `/api/*`; `60 req / 15 min` per `userId` on `/api/files/*`; `20 req / 15 min` per `userId` on `POST /api/extract-pdf`.
 - **Cloudflare R2 Presigned URL Security (`server/r2.js`, `server/routes/files.js`):**
   - Bucket `paperbase-files` keeps `r2.dev` public access disabled; R2 API token is scoped solely to **Object Read & Write** on `paperbase-files`.
+  - Objects are strictly user-scoped under `users/{userId}/{fileHash}.pdf` (tracked per user in `user_files`), so each user's files deduplicate across their folders while never mixing objects or dedup state across different users.
   - Presigned `PUT` URLs lock exact `ContentLength` and `ChecksumSHA256` into SigV4 (`forcePathStyle: true`) to prevent quota bypass and hash poisoning.
   - `/api/files/confirm` verifies `HeadObject` and reads 5 bytes (`Range: bytes=0-4`) to enforce `%PDF-` magic-byte signatures, auto-deleting invalid objects.
-  - `GET /api/files/:fileHash/presign-download` verifies document ownership in PostgreSQL and forces `ResponseContentType: 'application/pdf'` + `ResponseContentDisposition: 'attachment'` to mitigate stored XSS.
-  - `DELETE /api/documents/:id` locks the `files` row (`FOR UPDATE`) inside a transaction to prevent upload-vs-delete race conditions.
+  - `GET /api/files/:fileHash/presign-download` verifies document ownership + `user_files` ownership in PostgreSQL and forces `ResponseContentType: 'application/pdf'` + `ResponseContentDisposition: 'attachment'` to mitigate stored XSS.
+  - `DELETE /api/documents/:id` and `DELETE /api/projects/:id` lock `user_files` (`FOR UPDATE`) inside a transaction and delete `users/{userId}/{fileHash}.pdf` once that user has 0 remaining references across their folders.
 - **CORS:** Restricted to `ALLOWED_ORIGIN` (`https://paperbase-hub.duckdns.org`).
 - **Payload & File Validation:** `express.json({ limit: '1mb' })`, Multer `50 MB` cap, and `%PDF-` magic-byte signature verification on uploaded PDF buffers.
 - **Error Sanitization:** Stack traces and raw Gemini model responses are suppressed from production HTTP `500` payloads.

@@ -24,15 +24,10 @@ function normalizeHash(raw) {
 router.get('/usage', async (req, res, next) => {
   try {
     const { rows } = await query(
-      `SELECT COALESCE(SUM(f.size), 0)::bigint AS used_bytes
-       FROM (
-         SELECT DISTINCT d.file_hash
-         FROM documents d
-         INNER JOIN projects p ON p.id = d.project_id
-         WHERE p.user_id = $1
-       ) uf
-       INNER JOIN files f ON f.file_hash = uf.file_hash
-       WHERE f.storage_url LIKE 'r2:%'`,
+      `SELECT COALESCE(SUM(size), 0)::bigint AS used_bytes
+       FROM user_files
+       WHERE user_id = $1
+         AND storage_url LIKE 'r2:%'`,
       [req.userId]
     );
 
@@ -48,7 +43,7 @@ router.get('/usage', async (req, res, next) => {
 });
 
 /**
- * POST /api/files/presign-upload — Check dedup & quota, return 60s SigV4 PUT URL.
+ * POST /api/files/presign-upload — Check per-user dedup & global cap, return 60s SigV4 PUT URL.
  */
 router.post('/presign-upload', async (req, res, next) => {
   try {
@@ -71,19 +66,25 @@ router.post('/presign-upload', async (req, res, next) => {
     }
 
     const check = await withTransaction(async (client) => {
+      // Deduplicate only within the authenticated user's files (shared across their folders, isolated from other users)
       const { rows: existingRows } = await client.query(
-        `SELECT storage_url FROM files WHERE file_hash = $1 FOR UPDATE`,
-        [fileHash]
+        `SELECT storage_url
+         FROM user_files
+         WHERE user_id = $1 AND file_hash = $2
+         FOR UPDATE`,
+        [req.userId, fileHash]
       );
 
       if (existingRows.length > 0 && String(existingRows[0].storage_url || '').startsWith('r2:')) {
         return { alreadyExists: true, storageUrl: existingRows[0].storage_url };
       }
 
+      // Enforce global bucket cap across all users' R2 objects (+ any unmigrated legacy objects)
       const { rows: totalRows } = await client.query(
-        `SELECT COALESCE(SUM(size), 0)::bigint AS total_bytes
-         FROM files
-         WHERE storage_url LIKE 'r2:%'`
+        `SELECT (
+           COALESCE((SELECT SUM(size) FROM user_files WHERE storage_url LIKE 'r2:%'), 0) +
+           COALESCE((SELECT SUM(size) FROM files WHERE storage_url LIKE 'r2:files/%'), 0)
+         )::bigint AS total_bytes`
       );
       const totalUsed = Number(totalRows[0]?.total_bytes || 0);
       if (totalUsed + size > MAX_R2_STORAGE_BYTES) {
@@ -106,7 +107,7 @@ router.post('/presign-upload', async (req, res, next) => {
       });
     }
 
-    const signed = await createPresignedUploadUrl(fileHash, size);
+    const signed = await createPresignedUploadUrl(req.userId, fileHash, size);
     res.json({
       alreadyExists: false,
       uploadUrl: signed.uploadUrl,
@@ -118,7 +119,7 @@ router.post('/presign-upload', async (req, res, next) => {
 });
 
 /**
- * POST /api/files/confirm — Verify uploaded R2 object (%PDF- + size) and record in PostgreSQL.
+ * POST /api/files/confirm — Verify user-scoped R2 object (%PDF- + size) and record in PostgreSQL.
  */
 router.post('/confirm', async (req, res, next) => {
   try {
@@ -131,17 +132,27 @@ router.post('/confirm', async (req, res, next) => {
       return res.status(400).json({ error: 'Invalid SHA-256 fileHash' });
     }
 
-    const verified = await verifyR2PdfObject(fileHash);
+    const verified = await verifyR2PdfObject(req.userId, fileHash);
+    const userStorageUrl = getStorageUrl(req.userId, fileHash);
 
-    await query(
-      `INSERT INTO files (file_hash, file_type, size, storage_url)
-       VALUES ($1, 'application/pdf', $2, $3)
-       ON CONFLICT (file_hash) DO UPDATE SET
-         file_type = EXCLUDED.file_type,
-         size = EXCLUDED.size,
-         storage_url = EXCLUDED.storage_url`,
-      [fileHash, verified.size, getStorageUrl(fileHash)]
-    );
+    await withTransaction(async (client) => {
+      await client.query(
+        `INSERT INTO files (file_hash, file_type, size, storage_url)
+         VALUES ($1, 'application/pdf', $2, 'local-indexeddb')
+         ON CONFLICT (file_hash) DO NOTHING`,
+        [fileHash, verified.size]
+      );
+
+      await client.query(
+        `INSERT INTO user_files (user_id, file_hash, file_type, size, storage_url)
+         VALUES ($1, $2, 'application/pdf', $3, $4)
+         ON CONFLICT (user_id, file_hash) DO UPDATE SET
+           file_type = EXCLUDED.file_type,
+           size = EXCLUDED.size,
+           storage_url = EXCLUDED.storage_url`,
+        [req.userId, fileHash, verified.size, userStorageUrl]
+      );
+    });
 
     res.json({
       success: true,
@@ -154,7 +165,7 @@ router.post('/confirm', async (req, res, next) => {
 });
 
 /**
- * GET /api/files/:fileHash/presign-download — Verify ownership and return 60s GET URL.
+ * GET /api/files/:fileHash/presign-download — Verify ownership and return 60s GET URL for user's object.
  */
 router.get('/:fileHash/presign-download', async (req, res, next) => {
   try {
@@ -168,20 +179,25 @@ router.get('/:fileHash/presign-download', async (req, res, next) => {
     }
 
     const { rows } = await query(
-      `SELECT d.file_name, f.storage_url
+      `SELECT d.file_name, uf.storage_url
        FROM documents d
        INNER JOIN projects p ON p.id = d.project_id
-       INNER JOIN files f ON f.file_hash = d.file_hash
-       WHERE d.file_hash = $1 AND p.user_id = $2
+       INNER JOIN user_files uf ON uf.user_id = p.user_id AND uf.file_hash = d.file_hash
+       WHERE d.file_hash = $1 AND p.user_id = $2 AND uf.storage_url LIKE 'r2:%'
        LIMIT 1`,
       [fileHash, req.userId]
     );
 
-    if (rows.length === 0 || !String(rows[0].storage_url || '').startsWith('r2:')) {
+    if (rows.length === 0) {
       return res.status(404).json({ error: 'PDF not found in cloud storage for this user' });
     }
 
-    const downloadUrl = await createPresignedDownloadUrl(fileHash, rows[0].file_name);
+    const downloadUrl = await createPresignedDownloadUrl({
+      storageUrl: rows[0].storage_url,
+      userId: req.userId,
+      fileHash,
+      fileName: rows[0].file_name,
+    });
     res.json({ downloadUrl });
   } catch (err) {
     next(err);
