@@ -18,8 +18,14 @@ Paperbase was audited across frontend code, Express API routes, Docker/CI/CD con
 - All database queries scope ownership by `req.userId` (`projects.user_id = $userId`) through verified SQL joins.
 
 ### 3. API & Upload Hardening (`server/index.js`)
-- **HTTP Security Headers (`helmet`):** Sets `Content-Security-Policy` (restricted to `'self'`, Clerk Dev `*.clerk.accounts.dev`, Google Fonts, and locally bundled PDF.js `blob:` worker—zero external `unpkg.com` script dependency), `X-Content-Type-Options: nosniff`, and `X-Frame-Options: SAMEORIGIN`.
-- **Rate Limiting (`express-rate-limit`):** `300 req / 15 min` on `/api/*`; `20 req / 15 min` per authenticated `userId` on `POST /api/extract-pdf`.
+- **HTTP Security Headers (`helmet`):** Sets `Content-Security-Policy` (restricted to `'self'`, Clerk Dev `*.clerk.accounts.dev`, Google Fonts, `https://*.r2.cloudflarestorage.com`, and locally bundled PDF.js `blob:` worker—zero external `unpkg.com` script dependency), `X-Content-Type-Options: nosniff`, and `X-Frame-Options: SAMEORIGIN`.
+- **Rate Limiting (`express-rate-limit`):** `300 req / 15 min` on `/api/*`; `60 req / 15 min` per `userId` on `/api/files/*`; `20 req / 15 min` per `userId` on `POST /api/extract-pdf`.
+- **Cloudflare R2 Presigned URL Security (`server/r2.js`, `server/routes/files.js`):**
+  - Bucket `paperbase-files` keeps `r2.dev` public access disabled; R2 API token is scoped solely to **Object Read & Write** on `paperbase-files`.
+  - Presigned `PUT` URLs lock exact `ContentLength` and `ChecksumSHA256` into SigV4 (`forcePathStyle: true`) to prevent quota bypass and hash poisoning.
+  - `/api/files/confirm` verifies `HeadObject` and reads 5 bytes (`Range: bytes=0-4`) to enforce `%PDF-` magic-byte signatures, auto-deleting invalid objects.
+  - `GET /api/files/:fileHash/presign-download` verifies document ownership in PostgreSQL and forces `ResponseContentType: 'application/pdf'` + `ResponseContentDisposition: 'attachment'` to mitigate stored XSS.
+  - `DELETE /api/documents/:id` locks the `files` row (`FOR UPDATE`) inside a transaction to prevent upload-vs-delete race conditions.
 - **CORS:** Restricted to `ALLOWED_ORIGIN` (`https://paperbase-hub.duckdns.org`).
 - **Payload & File Validation:** `express.json({ limit: '1mb' })`, Multer `50 MB` cap, and `%PDF-` magic-byte signature verification on uploaded PDF buffers.
 - **Error Sanitization:** Stack traces and raw Gemini model responses are suppressed from production HTTP `500` payloads.
@@ -40,6 +46,7 @@ Paperbase was audited across frontend code, Express API routes, Docker/CI/CD con
 - `CLERK_SECRET_KEY` — Clerk secret key for JWT verification
 - `GEMINI_API_KEY` — Google Gemini API key
 - `ALLOWED_ORIGIN` — Allowed CORS origin(s)
+- `R2_ACCOUNT_ID` / `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` / `R2_BUCKET_NAME` — Scoped Cloudflare R2 credentials
 - `PORT` — Express listen port (`3001`)
 
 ## ⚠️ Remaining Low-Priority / Tracked Items

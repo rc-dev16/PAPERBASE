@@ -14,10 +14,11 @@
 **Top 3 most important flows:**
 
 1. **Project Creation & Document Upload Flow**
-   - User creates a project → Selects PDF → System computes SHA-256 hash → Checks global IndexedDB file store for duplicates → Saves PDF locally to IndexedDB (`globalFileStore`) → Sends in-memory PDF to `POST /api/extract-pdf` (Clerk JWT verified) → Gemini extracts metadata → Generates citations → Syncs document metadata and citations to PostgreSQL (`PUT /api/documents`, `PUT /api/citations`)
+   - User creates a project → Selects PDF → System computes SHA-256 hash → Saves PDF locally to IndexedDB (`globalFileStore`) → Requests a 60s SigV4 presigned `PUT` URL from `/api/files/presign-upload` → Uploads PDF directly from browser to **Cloudflare R2** (`files/{hash}.pdf`) → Confirms `%PDF-` signature via `/api/files/confirm` → Sends PDF in-memory to `POST /api/extract-pdf` → Gemini extracts metadata → Generates citations → Syncs document metadata and citations to PostgreSQL
 
-2. **Document Reading & Annotation Flow**
-   - User selects document → PDF loads from browser IndexedDB (`paperbase-global-files`) → User highlights text → Creates notes → System saves immediately to `localStorage` → Syncs highlights/notes to PostgreSQL via Express API (`PUT /api/highlights`, `PUT /api/notes`)
+2. **Document Reading, Recovery & Annotation Flow**
+   - User selects document → PDF loads from browser IndexedDB (`paperbase-global-files`) → If missing locally (e.g., new device/Incognito), fetches a 60s signed `GET` URL from `/api/files/{hash}/presign-download` and caches the R2 download in IndexedDB → User highlights text and creates notes → System saves to `localStorage` and syncs to PostgreSQL
+   - Legacy local-only or offline PDFs automatically reconcile to R2 via `src/utils/backgroundSync.ts` on project open and browser `'online'` events
 
 3. **Citation Management Flow**
    - System auto-generates citations (APA, IEEE, MLA, BibTeX) from extracted metadata → User can view/edit BibTeX → Export citations → Citations are file-scoped (`file_hash`) and synced to PostgreSQL
@@ -31,21 +32,47 @@
 - **Reverse Proxy**: Shared Caddy container (`mentor-connect-caddy-1`) routing `paperbase-hub.duckdns.org` via external `webproxy` network with automatic HTTPS
 - **CI/CD**: GitHub Actions (`.github/workflows/deploy.yml`) compiles Vite `dist/` on runner and deploys to `/opt/paperbase` on every push to `main`
 
-**Architecture**: 2-container VPS deployment (`Caddy HTTPS → Unified Express App → PostgreSQL 16`) + browser-local IndexedDB/localStorage
+**Architecture**: 2-container VPS deployment (`Caddy HTTPS → Unified Express App → PostgreSQL 16`) + direct-to-R2 presigned object storage + browser IndexedDB cache + silent background reconciliation (`src/utils/backgroundSync.ts`).
+
+### Architecture & Workflow Diagram
+
+```mermaid
+flowchart LR
+  User["Browser SPA (React + Vite)"]
+  IDB["IndexedDB + localStorage\n(Primary Offline Cache)"]
+  BgSync["backgroundSync.ts\n(Serial R2 Reconciliation)"]
+  Clerk["Clerk Auth\n(Session JWTs)"]
+  R2["Cloudflare R2\n(Private PDF Bucket, 9.5 GB Cap)"]
+  Caddy["Shared Caddy Proxy\n(paperbase-hub.duckdns.org)"]
+  App["paperbase-app (:3001)\n(Express API + Static dist/)"]
+  PG["paperbase-db\n(PostgreSQL 16)"]
+  Gemini["Google Gemini API\n(In-memory AI Extraction)"]
+
+  User <--> IDB
+  IDB --> BgSync
+  BgSync --> App
+  User <--> Clerk
+  User <-->|"60s SigV4 Presigned PUT/GET"| R2
+  User -->|"Clerk Bearer JWT"| Caddy --> App
+  App -->|"Ownership SQL"| PG
+  App -->|"Presign / 5-byte %PDF- Verify / Delete"| R2
+  App -->|"PDF Buffer"| Gemini
+```
 
 ---
 
 ## 2. Backend & API Details
 
 ### API Endpoints
-**Count:** 14 REST endpoints across 6 route groups + health check
+**Count:** 19 REST endpoints across 6 route groups + health check
 
-- `GET /health` — Public liveness, Gemini configuration, and PostgreSQL connectivity status
+- `GET /health` — Public liveness, Gemini configuration, PostgreSQL connectivity, and R2 status
 - `GET/PUT /api/projects`, `PATCH /api/projects/:id/access`, `DELETE /api/projects/:id`
-- `GET /api/documents/project/:projectId`, `PUT /api/documents`, `PATCH /api/documents/trash`, `DELETE /api/documents/:id`
+- `GET /api/documents/project/:projectId` (includes `storage_url`), `PUT /api/documents`, `PATCH /api/documents/trash`, `DELETE /api/documents/:id`
 - `GET /api/notes/document/:documentId`, `PUT /api/notes`, `DELETE /api/notes/:id`
 - `GET /api/highlights/document/:documentId`, `PUT /api/highlights`, `DELETE /api/highlights/:id`
 - `GET /api/citations/:fileHash`, `PUT /api/citations`
+- `GET /api/files/usage`, `POST /api/files/presign-upload`, `POST /api/files/confirm`, `GET /api/files/:fileHash/presign-download`
 - `POST /api/extract-pdf` — In-memory PDF metadata extraction via Google Gemini API (Clerk JWT protected, rate-limited, `%PDF-` magic-byte validated)
 
 ### Database
@@ -55,7 +82,7 @@
 
 **Tables:**
 1. `projects` (`id`, `user_id`, `name`, `description`, `created_at`, `last_accessed`)
-2. `files` (`file_hash`, `file_type`, `size`, `storage_url`, `created_at`) — metadata & deduplication tracking (`storage_url = 'local-indexeddb'`)
+2. `files` (`file_hash`, `file_type`, `size`, `storage_url`, `created_at`) — metadata & deduplication tracking (`storage_url = 'r2:files/{hash}.pdf'` after R2 confirm, or `'local-indexeddb'` while local-only)
 3. `documents` (`id`, `project_id`, `file_hash`, `title`, `file_name`, `file_type`, `version`, `deleted_at`, `trash_until`, `created_at`)
 4. `notes` (`id`, `document_id`, `highlight_id`, `content`, `created_at`, `updated_at`)
 5. `highlights` (`id`, `document_id`, `file_hash`, `page_number`, `text`, `rects`, `color`, `created_at`)
@@ -68,7 +95,8 @@
 - `highlights.document_id` → `documents.id` (FK, `ON DELETE CASCADE`)
 
 **PDF Binary Storage:**
-- Browser-local **IndexedDB** (`paperbase-global-files`) keyed by SHA-256 `fileHash` (no PDF binaries stored on VPS disk)
+- **Primary cache:** Browser-local **IndexedDB** (`paperbase-global-files`) keyed by SHA-256 `fileHash`
+- **Cloud backup:** Private **Cloudflare R2** bucket (`paperbase-files`, key `files/{fileHash}.pdf`, `9.5 GB` cap) accessed via 60s SigV4 presigned URLs (0 bytes stored on VPS disk)
 
 ---
 
@@ -111,9 +139,9 @@
 |---|---|
 | **User Roles** | 1 (per-user data isolation) |
 | **Database Tables** | 6 (`projects`, `files`, `documents`, `notes`, `highlights`, `citations`) |
-| **API Endpoints** | 15 (1 health + 13 CRUD + 1 AI extraction) |
+| **API Endpoints** | 19 (1 health + 13 DB CRUD + 4 R2 presign/usage + 1 AI extraction) |
 | **Citation Formats** | 4 (APA, IEEE, MLA, BibTeX) |
-| **Storage Layers** | 2 (IndexedDB/localStorage primary, PostgreSQL 16 metadata backup) |
+| **Storage Layers** | 3 (IndexedDB/localStorage primary, PostgreSQL 16 metadata, Cloudflare R2 PDF binaries) |
 | **Authentication Provider** | Clerk |
 | **Hosting** | InterServer VPS (Docker Compose + shared Caddy + GitHub Actions CI/CD) |
 | **Trash Retention Period** | 10 days |

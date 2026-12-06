@@ -21,9 +21,10 @@
 </p>
 
 <p align="center">
-  <!-- Auth / DB -->
+  <!-- Auth / DB / Storage -->
   <img src="https://img.shields.io/badge/Auth-Clerk-6C47FF?style=flat-square&logo=clerk&logoColor=white" />
   <img src="https://img.shields.io/badge/Database-PostgreSQL%2016-4169E1?style=flat-square&logo=postgresql&logoColor=white" />
+  <img src="https://img.shields.io/badge/Storage-Cloudflare%20R2-F38020?style=flat-square&logo=cloudflare&logoColor=white" />
   <img src="https://img.shields.io/badge/Offline--First-IndexedDB-orange?style=flat-square" />
 </p>
 
@@ -48,10 +49,12 @@ Paperbase is a full-stack research workspace designed to organize papers, extrac
 
 It combines:
 
-- 📄 **Local-first document storage** (IndexedDB + `localStorage`)
+- 📄 **Local-first document storage** (IndexedDB + `localStorage` for instant zero-latency reading)
+- ☁️ **Zero-VPS-load cloud PDF storage** (Cloudflare R2 via direct SigV4 presigned URLs)
 - 🧠 **AI-powered metadata extraction** (Google Gemini)
 - 🔐 **Authenticated API access** (Clerk JWT verification via `@clerk/backend`)
 - 🐘 **Self-hosted PostgreSQL 16** (durable metadata, notes, highlights, and citations)
+- 🔄 **Silent background reconciliation** (automatically syncs offline/legacy local PDFs to R2)
 - 🐳 **Single-VPS Docker deployment** (Express + Caddy HTTPS + GitHub Actions CI/CD)
 
 ## 🚀 Feature Highlights
@@ -106,26 +109,97 @@ It combines:
 
 ### High-Level Overview
 
+```mermaid
+flowchart TB
+  User["Researcher (Browser SPA)"]
+
+  subgraph Browser["Browser Local Storage"]
+    IDB["IndexedDB (paperbase-global-files)\nPDF binaries keyed by SHA-256"]
+    LS["localStorage\nProjects, docs, notes, highlights, AI cache"]
+    BgSync["backgroundSync.ts\nSerial R2 & metadata reconciliation"]
+  end
+
+  subgraph Edge["Identity & Cloud Object Storage"]
+    Clerk["Clerk Auth\nSession & JWTs"]
+    R2["Cloudflare R2 (paperbase-files)\nPrivate bucket, 9.5 GB cap"]
+  end
+
+  subgraph VPS["InterServer VPS (Docker Compose + Shared Caddy)"]
+    Caddy["Shared Caddy Proxy\nHTTPS paperbase-hub.duckdns.org"]
+    App["paperbase-app (:3001)\nExpress API + Static Vite dist/"]
+    PG["paperbase-db\nPostgreSQL 16 (internal network)"]
+    Backup["Nightly Cron\nAES-256 pg_dump -> GitHub backup repo"]
+  end
+
+  Gemini["Google Gemini API\nIn-memory PDF metadata extraction"]
+
+  User <--> IDB
+  User <--> LS
+  User --> BgSync
+  User <--> Clerk
+  User <-->|"60s SigV4 Presigned PUT / GET (0 VPS bytes)"| R2
+  User -->|"Clerk Bearer JWT"| Caddy
+  Caddy --> App
+  App -->|"Ownership-scoped SQL"| PG
+  App -->|"Presign / 5-byte %PDF- verify / delete"| R2
+  App -->|"PDF buffer"| Gemini
+  PG --> Backup
 ```
-Browser (React 18 + Vite SPA)
-│
-├── IndexedDB (PDF binaries keyed by SHA-256)
-├── localStorage (projects, documents, notes, highlights, knowledge cache)
-├── Clerk (Authentication & session JWTs)
-│
-└── InterServer VPS (Caddy HTTPS → Unified Express Server :3001)
-    ├── Serves static Vite dist/ SPA
-    ├── /api/* CRUD routes (Clerk JWT auth + PostgreSQL 16)
-    └── /api/extract-pdf (In-memory PDF → Google Gemini API)
+
+### 🔄 Core Workflows
+
+#### 1. Upload, Direct-to-R2 Backup & AI Extraction
+
+```mermaid
+sequenceDiagram
+  participant Browser as Browser (ProjectPage)
+  participant IDB as IndexedDB
+  participant API as Express API (:3001)
+  participant R2 as Cloudflare R2
+  participant Gemini as Google Gemini
+  participant PG as PostgreSQL 16
+
+  Browser->>Browser: Compute SHA-256 hash & check 50 MB limit
+  Browser->>IDB: Save PDF locally (instant zero-latency open)
+  Browser->>API: POST /api/files/presign-upload
+  API->>PG: Check r2:* dedup & 9.5 GB cap
+  alt Not yet in R2
+    API-->>Browser: 60s SigV4 PUT URL (ContentLength + ChecksumSHA256)
+    Browser->>R2: Direct PUT PDF bytes
+    Browser->>API: POST /api/files/confirm
+    API->>R2: HeadObject + 5-byte %PDF- check
+    API->>PG: Store storage_url = r2:files/{hash}.pdf
+  end
+  Browser->>API: POST /api/extract-pdf (cache miss)
+  API->>Gemini: Extract bibliographic metadata
+  Gemini-->>Browser: Structured metadata -> citations
+  Browser->>API: PUT /api/documents & PUT /api/citations
+  API->>PG: Persist metadata & citations
+```
+
+#### 2. Cross-Device R2 Recovery & Silent Background Sync
+
+```mermaid
+flowchart LR
+  Open["Open Project or Browser 'online' Event"] --> CheckLocal{"PDF in IndexedDB?"}
+  CheckLocal -->|"Yes"| ReadFast["Render immediately in PDFViewer"]
+  CheckLocal -->|"No (new device / Incognito)"| PresignGet["GET /api/files/{hash}/presign-download"]
+  PresignGet --> FetchR2["Fetch directly from Cloudflare R2"]
+  FetchR2 --> CacheIDB["Save to IndexedDB & render"]
+
+  Open --> Reconcile["reconcileProjectStorage() (Serial Queue = 1)"]
+  Reconcile --> Compare{"storage_url starts with r2:?"}
+  Compare -->|"Yes"| Done["Already backed up"]
+  Compare -->|"No (legacy local-only / offline upload)"| Backfill["Backfill /api/documents + Direct PUT to R2 + /confirm"]
 ```
 
 ### 🔑 Core Design Principles
 
 - **Offline-first** → IndexedDB / `localStorage` is primary for instant UI response
-- **Non-blocking sync** → PostgreSQL mirrors structured metadata (projects, documents, notes, highlights, citations)
-- **Local PDF binaries** → PDF files stay in browser IndexedDB (no server disk storage for PDFs)
-- **Deduplicated knowledge** → SHA-256 hash avoids redundant Gemini calls
-- **Security by design** → Clerk JWT verification, Helmet CSP, rate limiting, `%PDF-` signature validation, private DB network, and non-root Docker user
+- **Direct-to-R2 presigned URLs** → PDFs upload/download directly between browser and Cloudflare R2 (0 bytes stored on or proxied through the VPS)
+- **Silent background sync** → Automatic reconciliation uploads legacy local-only or offline PDFs to R2 on project open / `'online'` events
+- **Deduplicated storage & knowledge** → SHA-256 content addressing avoids duplicate R2 objects and redundant Gemini calls
+- **Security by design** → Clerk JWT verification, SigV4 `ContentLength` + `ChecksumSHA256` locking, 5-byte `%PDF-` R2 verification, Helmet CSP, rate limiting, private DB network, and non-root Docker user
 
 ## 🛠️ Tech Stack
 
@@ -139,10 +213,11 @@ Browser (React 18 + Vite SPA)
 - **shadcn/ui + Radix UI** — accessible component primitives
 - **TanStack Query** — query provider
 
-### Backend & Database
+### Backend, Database & Storage
 
 - **Node.js 20** + **Express** (`server/index.js`)
 - **PostgreSQL 16** (`postgres:16-alpine` via `pg`)
+- **Cloudflare R2** (`@aws-sdk/client-s3` + `@aws-sdk/s3-request-presigner`) — private S3-compatible object storage
 - **Clerk** (`@clerk/clerk-react` + `@clerk/backend`)
 - **Google Gemini API** (`@google/generative-ai`)
 - **Multer** (in-memory PDF upload handling, 50 MB max)
@@ -173,9 +248,10 @@ Browser (React 18 + Vite SPA)
 - **IndexedDB** (`paperbase-global-files`) → PDF binaries keyed by SHA-256 hash
 - **localStorage** → projects, document metadata, notes, highlights, settings, knowledge cache
 
-### Server (PostgreSQL 16)
+### Server & Cloud (PostgreSQL 16 + Cloudflare R2)
 
 - **PostgreSQL (`paperbase-db`)** → durable backup & cross-device metadata recovery for `projects`, `files`, `documents`, `notes`, `highlights`, and `citations`
+- **Cloudflare R2 (`paperbase-files`)** → private S3-compatible PDF binary backup (`files/{fileHash}.pdf`) accessed via 60-second SigV4 presigned URLs (`9.5 GB` cap enforced below the `10 GB` free tier)
 - Schema version-controlled in `server/migrations/001_init.sql` (applied automatically on server startup)
 
 ## ⚙️ Environment Variables
@@ -197,6 +273,10 @@ DATABASE_URL=postgresql://paperbase:your_password@localhost:5432/paperbase
 CLERK_SECRET_KEY=sk_test_...
 GEMINI_API_KEY=your_gemini_api_key
 ALLOWED_ORIGIN=https://paperbase-hub.duckdns.org
+R2_ACCOUNT_ID=your_cloudflare_account_id
+R2_ACCESS_KEY_ID=your_r2_access_key_id
+R2_SECRET_ACCESS_KEY=your_r2_secret_access_key
+R2_BUCKET_NAME=paperbase-files
 ```
 
 ## 📁 Project Structure
@@ -210,17 +290,18 @@ paperbase-research-hub-main/
 │   │   └── useApiClient.ts    # Clerk-authenticated API client hook
 │   ├── lib/
 │   │   └── apiClient.ts       # Fetch wrapper attaching Clerk Bearer JWT
-│   ├── utils/                 # Sync (*Sync.ts), local storage, citations, trash, AI extraction
+│   ├── utils/                 # Sync (*Sync.ts, backgroundSync.ts, uploadPdfToR2.ts), local storage, citations, trash
 │   └── types/                 # TypeScript interfaces
 │
 ├── server/
 │   ├── index.js               # Unified Express server (API + static dist/ SPA + security middleware)
 │   ├── db.js                  # PostgreSQL pool, transactions, schema initialization
+│   ├── r2.js                  # Cloudflare R2 SigV4 presigner, 5-byte %PDF- verifier, cleanup
 │   ├── middleware/
 │   │   └── auth.js            # Clerk JWT verification middleware
 │   ├── migrations/
 │   │   └── 001_init.sql       # PostgreSQL 16 schema
-│   ├── routes/                # Modular CRUD routers (projects, documents, notes, highlights, citations)
+│   ├── routes/                # Modular routers (projects, documents, notes, highlights, citations, files)
 │   └── Dockerfile             # Non-root production container (Express + built dist/)
 │
 ├── scripts/
@@ -287,12 +368,13 @@ Deployment is automated via [`.github/workflows/deploy.yml`](.github/workflows/d
 
 All `/api/*` routes require `Authorization: Bearer <clerk_session_token>`:
 
-- `GET /health` — Server, Gemini, and PostgreSQL health check (public)
+- `GET /health` — Server, Gemini, PostgreSQL, and R2 status check (public)
 - `GET / PUT / PATCH /:id/access / DELETE /:id` on `/api/projects`
 - `GET /project/:projectId / PUT / PATCH /trash / DELETE /:id` on `/api/documents`
 - `GET /document/:documentId / PUT / DELETE /:id` on `/api/notes`
 - `GET /document/:documentId / PUT / DELETE /:id` on `/api/highlights`
 - `GET /:fileHash / PUT` on `/api/citations`
+- `GET /usage / POST /presign-upload / POST /confirm / GET /:fileHash/presign-download` on `/api/files`
 - `POST /api/extract-pdf` — Multipart PDF metadata extraction via Gemini (50 MB max, `%PDF-` validated)
 
 See [server/README.md](server/README.md) for detailed backend documentation.
