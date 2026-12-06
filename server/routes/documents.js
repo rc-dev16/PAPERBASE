@@ -22,9 +22,11 @@ router.get('/project/:projectId', async (req, res, next) => {
   try {
     const { rows } = await query(
       `SELECT d.id, d.project_id, d.file_hash, d.title, d.file_name, d.file_type,
-              d.version, d.deleted_at, d.trash_until, d.created_at
+              d.version, d.deleted_at, d.trash_until, d.created_at,
+              f.storage_url
        FROM documents d
        INNER JOIN projects p ON p.id = d.project_id
+       LEFT JOIN files f ON f.file_hash = d.file_hash
        WHERE d.project_id = $1 AND p.user_id = $2
        ORDER BY d.created_at DESC`,
       [req.params.projectId, req.userId]

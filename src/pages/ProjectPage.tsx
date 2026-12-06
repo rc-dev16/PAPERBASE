@@ -39,6 +39,7 @@ import {
 } from '@/utils/globalFileStore';
 import { canUploadFile } from '@/utils/storageUsage';
 import { uploadPdfToR2, downloadPdfFromR2 } from '@/utils/uploadPdfToR2';
+import { reconcileProjectStorage, markHashSyncedInSession } from '@/utils/backgroundSync';
 import { syncDocumentToBackend, syncDocumentsTrashState, loadDocumentsFromBackend } from '@/utils/documentSync';
 import { syncProjectToBackend, updateProjectLastAccessed } from '@/utils/projectSync';
 import { syncCitationToBackend, syncCitationsToBackend } from '@/utils/citationSync';
@@ -213,6 +214,11 @@ export const ProjectPage = () => {
           // Filter active and trash documents separately
           const activeDocs = filterActiveDocuments(cleanedDocs);
           setDocuments(activeDocs);
+
+          // Silent background reconciliation: backfill any legacy/offline local PDFs to PostgreSQL + R2
+          if (apiClient && activeDocs.length > 0) {
+            reconcileProjectStorage(activeDocs, project.id, apiClient).catch(() => {});
+          }
           
           // Store all documents (including trash) for trash view access
           // We'll filter trash documents on demand in the render
@@ -300,6 +306,18 @@ export const ProjectPage = () => {
 
     loadFiles();
   }, [project?.id, user?.id, apiClient]);
+
+  // Automatically reconcile local-only/offline documents when browser regains connectivity
+  useEffect(() => {
+    if (!project?.id || !apiClient || documents.length === 0) return;
+
+    const handleOnline = () => {
+      reconcileProjectStorage(documents, project.id, apiClient).catch(() => {});
+    };
+
+    window.addEventListener('online', handleOnline);
+    return () => window.removeEventListener('online', handleOnline);
+  }, [project?.id, apiClient, documents]);
 
   // Load file on demand when active document changes (lazy loading)
   useEffect(() => {
@@ -785,6 +803,7 @@ export const ProjectPage = () => {
       try {
         if (apiClient) {
           await uploadPdfToR2(file, fileHash, apiClient);
+          markHashSyncedInSession(fileHash);
         }
       } catch (error) {
         const errorMessage = error instanceof Error ? error.message : String(error);

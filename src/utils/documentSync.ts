@@ -19,6 +19,7 @@ export interface FrontendDocument {
   trashUntil?: string;
   addedDate?: string;
   size?: number;
+  storageUrl?: string;
   [key: string]: unknown;
 }
 
@@ -34,6 +35,7 @@ interface BackendDocument {
   trash_until: string | null;
   created_at?: string;
   size?: number;
+  storage_url?: string | null;
 }
 
 function toBackendDocument(doc: FrontendDocument): BackendDocument | null {
@@ -150,6 +152,7 @@ export async function loadDocumentsFromBackend(
       deletedAt: row.deleted_at || undefined,
       trashUntil: row.trash_until || undefined,
       addedDate: row.created_at || undefined,
+      storageUrl: row.storage_url || undefined,
     }));
   } catch {
     return [];
