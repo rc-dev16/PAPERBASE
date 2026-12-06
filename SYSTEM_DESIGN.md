@@ -1,8 +1,8 @@
 # Paperbase Research Hub — System Design Document
 
-> **Version:** 1.0  
-> **Status:** Active development  
-> **Last updated:** July 2026  
+> **Version:** 2.0  
+> **Status:** Production (InterServer VPS + PostgreSQL 16)  
+> **Last updated:** December 2026  
 > **Audience:** Engineers, reviewers, and contributors who need a complete mental model of the system
 
 ---
@@ -38,24 +38,25 @@ Researchers, students, and academics who need:
 
 - Project-based paper organization
 - Instant local reading and annotation (even with flaky networks)
-- Durable cloud backup across devices
+- Durable PostgreSQL backup of projects, documents, notes, highlights, and citations
 - Deterministic multi-format citations without fighting reference managers
 
 ### Core value proposition
 
 | Principle | What it means in practice |
 |-----------|---------------------------|
-| **Local-first** | IndexedDB + localStorage are the source of truth; the UI never blocks on the network |
-| **Cloud as backup** | Supabase Postgres + Storage sync is best-effort and non-blocking |
-| **Content-addressed files** | SHA-256 hashing deduplicates binaries and AI results across projects |
-| **Thin AI edge** | Gemini runs only on a small Express service; the API key never ships to the browser |
+| **Local-first** | IndexedDB + `localStorage` are the primary working store; the UI never blocks on the network |
+| **PostgreSQL metadata backup** | Express API + self-hosted PostgreSQL 16 mirrors structured metadata asynchronously |
+| **Local PDF binaries** | PDF binaries stay strictly in browser IndexedDB (`paperbase-global-files`, no server-side PDF storage) |
+| **Content-addressed deduplication** | SHA-256 hashing deduplicates local PDFs and cached Gemini metadata across projects |
+| **Hardened API edge** | Clerk JWT verification, Helmet CSP, rate limiting, and `%PDF-` signature validation protect all endpoints |
 
 ### What Paperbase is *not*
 
 - Not a RAG / chat-over-papers product
 - Not a collaborative multi-user editing suite
 - Not a full Zotero replacement (no browser connector, no group libraries)
-- Not a custom CRUD API server — most data ops go browser → Supabase directly
+- Not a remote PDF file hosting service (PDFs remain in browser IndexedDB by design)
 
 ---
 
@@ -63,19 +64,19 @@ Researchers, students, and academics who need:
 
 ### Goals
 
-1. Instant PDF open / annotate / note UX from local storage
-2. Safe, deduplicated cloud backup of files and research metadata
-3. AI-assisted bibliographic extraction without exposing secrets client-side
+1. Instant PDF open / annotate / note UX from local IndexedDB and `localStorage`
+2. Durable, user-isolated PostgreSQL backup of research metadata (`projects`, `documents`, `notes`, `highlights`, `citations`)
+3. Authenticated AI-assisted bibliographic extraction without exposing `GEMINI_API_KEY` client-side
 4. Soft-delete trash with restore and reference-safe hard delete
 5. Deterministic citations (APA, IEEE, MLA, BibTeX) reusable across projects
+6. Lightweight single-VPS deployment coexisting safely alongside existing services
 
 ### Non-goals (current scope)
 
 1. Vector search / semantic retrieval over paper corpora
 2. Real-time multiplayer collaboration
 3. Role-based access (admin / mentor / student)
-4. In-repo SQL migration pipeline (schema lives in Supabase dashboard today)
-5. Authenticated / rate-limited public AI API (documented as a known gap)
+4. Server-side PDF binary storage / cross-device binary blob syncing
 
 ---
 
@@ -85,26 +86,26 @@ Researchers, students, and academics who need:
 
 ```mermaid
 flowchart LR
-  subgraph Client
+  subgraph Client["Browser (SPA)"]
     React[React 18 + TypeScript]
     Vite[Vite 5]
     Tailwind[Tailwind + shadcn/ui]
-    PDF[react-pdf / pdf.js]
+    PDF[react-pdf / bundled pdf.js worker]
     IDB[(IndexedDB + localStorage)]
   end
 
-  subgraph Auth
+  subgraph Auth["Identity"]
     Clerk[Clerk]
   end
 
-  subgraph Data
-    SB[(Supabase Postgres)]
-    Storage[(Supabase Storage)]
+  subgraph VPS["InterServer VPS (Docker + Shared Caddy)"]
+    Caddy[Shared Caddy HTTPS<br/>paperbase-hub.duckdns.org]
+    Express[paperbase-app :3001<br/>Express API + Static dist/]
+    PG[(paperbase-db<br/>PostgreSQL 16 Alpine)]
   end
 
-  subgraph AI
-    Express[Express on Railway]
-    Gemini[Google Gemini]
+  subgraph AI["Google Cloud"]
+    Gemini[Google Gemini API]
   end
 
   React --> Vite
@@ -112,10 +113,10 @@ flowchart LR
   React --> PDF
   React --> IDB
   React --> Clerk
-  React -->|JWT accessToken| SB
-  React -->|JWT accessToken| Storage
-  React -->|multipart PDF| Express
-  Express --> Gemini
+  React -->|HTTPS| Caddy
+  Caddy --> Express
+  Express -->|pg pool| PG
+  Express -->|in-memory PDF| Gemini
 ```
 
 ### Detailed inventory
@@ -124,36 +125,41 @@ flowchart LR
 |-------|------------|-----------------|
 | **Language** | TypeScript | `^5.8.3` |
 | **UI** | React + React DOM | `^18.3.1` |
-| **Build** | Vite + SWC | `^5.4.19` / `@vitejs/plugin-react-swc` |
+| **Build** | Vite + SWC | `^5.4.19` / `@vitejs/plugin-react-swc` (built in GitHub Actions) |
 | **Routing** | React Router | `^6.30.1` |
 | **Styling** | Tailwind CSS + shadcn/ui + Radix | Tailwind `^3.4.17` |
 | **Motion** | Framer Motion | `^11.18.2` |
-| **PDF** | `react-pdf` + `pdfjs-dist` | `^9.2.1` / `^5.4.449` |
-| **Auth** | Clerk (`@clerk/clerk-react`) | `^5.59.0` |
-| **Database client** | `@supabase/supabase-js` | `^2.89.0` |
-| **AI service** | Express + `@google/generative-ai` | Express `^4.21.1`, Gemini SDK `^0.21.0` |
-| **Uploads (AI)** | Multer (memory) | `^1.4.5-lts.1` |
-| **Hosting** | Railway (Nixpacks, Node 20) | Frontend + backend as separate services |
-| **Object storage** | Supabase Storage bucket `files` | Path = `{fileHash}.pdf` |
+| **PDF** | `react-pdf` + bundled `pdfjs-dist` worker | `^9.2.1` (uses bundled `4.8.69` worker, no external CDN) |
+| **Auth** | Clerk (`@clerk/clerk-react` + `@clerk/backend`) | `^5.59.0` / `^1.31.0` |
+| **Backend & Static Host** | Express (`server/index.js`) | `^4.21.1` (serves both `/api/*` and `dist/`) |
+| **Database** | PostgreSQL 16 (`postgres:16-alpine`) + `pg` | `pg` `^8.13.1`, schema in `server/migrations/001_init.sql` |
+| **Security** | `helmet` + `express-rate-limit` | `helmet` `^8.0.0`, `express-rate-limit` `^7.5.0` |
+| **AI service** | `@google/generative-ai` | `^0.21.0` |
+| **Uploads (AI)** | Multer (memory only) | `^1.4.5-lts.1`, `%PDF-` signature checked |
+| **Hosting** | InterServer VPS (Docker Compose + shared Caddy) | `paperbase-app` + `paperbase-db`, DuckDNS HTTPS |
+| **CI/CD** | GitHub Actions | `.github/workflows/deploy.yml` |
+| **Backups** | AES-256 `openssl` + `pg_dump` | Nightly cron → private GitHub backup repo (`scripts/backup-to-github.sh`) |
 | **IDs** | `nanoid` | `^5.1.6` |
 
 ### Environment variables
 
-**Frontend (build-time `VITE_*`):**
+**Frontend (build-time `VITE_*` in GitHub Actions / `.env`):**
 
 | Variable | Purpose |
 |----------|---------|
-| `VITE_CLERK_PUBLISHABLE_KEY` | Clerk browser SDK |
-| `VITE_SUPABASE_URL` | Supabase project URL |
-| `VITE_SUPABASE_PUBLISHABLE_KEY` | Supabase anon / publishable key |
-| `VITE_API_URL` | Express AI service base URL |
+| `VITE_CLERK_PUBLISHABLE_KEY` | Clerk browser SDK publishable key |
+| `VITE_API_URL` | Unified backend/origin URL (`https://paperbase-hub.duckdns.org` in production, `http://localhost:3001` in dev) |
 
-**Backend (`server/.env`):**
+**Backend (`server/.env` / VPS `.env`):**
 
 | Variable | Purpose |
 |----------|---------|
+| `DATABASE_URL` | PostgreSQL connection string (`postgresql://paperbase:...@paperbase-db:5432/paperbase` in Docker) |
+| `CLERK_SECRET_KEY` | Clerk secret key for `@clerk/backend` JWT verification |
 | `GEMINI_API_KEY` | Google Generative AI secret |
+| `ALLOWED_ORIGIN` | Allowed CORS origin (`https://paperbase-hub.duckdns.org`) |
 | `PORT` | Listen port (default `3001`) |
+| `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | PostgreSQL container credentials |
 
 ---
 
@@ -161,22 +167,20 @@ flowchart LR
 
 | Choice | Rationale |
 |--------|-----------|
-| **Offline-first (IndexedDB + localStorage)** | Research reading must feel native. Sync failures must never block highlighting, notes, or navigation. |
-| **Clerk** | Hosted auth (Sign-in / Sign-up UI, sessions, JWT templates) without building identity infrastructure. |
-| **Supabase (Postgres + Storage + RLS)** | Browser-direct PostgREST + object storage with row-level security. Avoids writing a custom CRUD API for projects, documents, notes, highlights, citations, and files. |
-| **Clerk JWT → Supabase RLS** | Official third-party auth pattern: `sub` claim = Clerk user id = `projects.user_id`. Isolation without an app server. |
-| **Express + Gemini on Railway** | Keeps `GEMINI_API_KEY` off the client. Multer memory upload is enough for metadata extraction on moderate PDFs. |
-| **Vite + React + shadcn** | Fast SPA iteration for a document-heavy workspace; Radix primitives for accessible dialogs/sheets. |
-| **react-pdf / pdf.js** | In-browser rendering and text selection for highlights — no native PDF plugin. |
-| **SHA-256 content addressing** | One binary + one Gemini extraction per unique PDF, even if the paper appears in many projects. Cuts storage and AI cost. |
-| **Railway dual services** | Separate frontend static host and AI microservice; independent scaling and deploys. |
+| **Offline-first (IndexedDB + `localStorage`)** | Research reading must feel native. Sync failures never block highlighting, notes, or navigation. |
+| **Clerk** | Hosted auth (Sign-in / Sign-up UI, session tokens) verified server-side via `@clerk/backend`. |
+| **Self-hosted PostgreSQL 16 + Express API** | Eliminates external BaaS limits and cost, puts schema/authorization in version control (`server/migrations/001_init.sql`), and fits comfortably inside ~100 MiB RAM. |
+| **Unified `paperbase-app` container** | Serving `dist/` and `/api/*` from one Node 20 Express container eliminates a separate frontend Node process and avoids cross-origin CORS complexity under one DuckDNS domain. |
+| **Shared Caddy reverse proxy** | Reuses the VPS's existing `mentor-connect-caddy-1` via external Docker network `webproxy`, avoiding port `80`/`443` conflicts. |
+| **GitHub Actions build offloading** | Compiling Vite/TypeScript on GitHub's runner prevents CPU/RAM spikes on the shared 1-core VPS. |
+| **Locally bundled `pdf.worker.min.mjs`** | Removes external `unpkg.com` script dependency and enables strict `Content-Security-Policy` headers. |
+| **SHA-256 content addressing** | One local binary + one Gemini extraction per unique PDF across all projects. |
 
 ### Architectural trade-offs accepted
 
-1. **Most “backend” is the browser talking to Supabase** — simpler ops, but requires correct RLS and careful client usage.
-2. **Sync is best-effort** — eventual consistency; local wins for UX.
-3. **AI service is intentionally thin** — two endpoints only; not a domain API.
-4. **Schema not versioned in-repo** — faster iteration early; migration discipline is a follow-up.
+1. **PDF binaries live in browser IndexedDB only** — zero VPS disk usage for PDFs, but clearing browser data or switching devices requires re-attaching PDF files (while projects, documents metadata, notes, highlights, and citations recover from PostgreSQL).
+2. **Sync is best-effort** — eventual consistency; local state wins for interactive UX.
+3. **Single-VPS stateful database** — mitigated by nightly AES-256 encrypted `pg_dump` backups pushed off-server to a private GitHub repository.
 
 ---
 
@@ -187,7 +191,7 @@ flowchart LR
 - Create / rename / delete research **projects**
 - Multiple documents per project
 - Dashboard search by project name / description (client-side filter)
-- User-scoped localStorage with Supabase recovery when local cache is empty
+- User-scoped `localStorage` with PostgreSQL recovery when local cache is empty
 
 **Key files:** `src/pages/DashboardPage.tsx`, `src/utils/projectStorage.ts`, `src/utils/projectSync.ts`
 
@@ -195,35 +199,35 @@ flowchart LR
 
 - Drag-and-drop PDF add dialog
 - SHA-256 hash before store
-- Global IndexedDB file store keyed by hash
-- Supabase Storage upload with dedup on `files.file_hash`
-- Soft storage quotas (per-file and total)
+- Global IndexedDB file store keyed by hash (`paperbase-global-files`)
+- 50 MB per-file validation (`storageUsage.ts`, matching Gemini API limit)
 
-**Key files:** `src/components/workspace/AddDocumentDialog.tsx`, `src/utils/fileHash.ts`, `src/utils/globalFileStore.ts`, `src/utils/uploadPdfToSupabase.ts`
+**Key files:** `src/components/workspace/AddDocumentDialog.tsx`, `src/utils/fileHash.ts`, `src/utils/globalFileStore.ts`, `src/utils/storageUsage.ts`
 
 ### 5.3 AI metadata extraction
 
-- `POST /api/extract-pdf` sends PDF to Express → Gemini
+- `POST /api/extract-pdf` sends PDF (Clerk JWT authenticated) to Express → Gemini
+- Validates both MIME type and `%PDF-` magic-byte signature
 - Returns structured bibliographic JSON (title, authors, abstract, DOI, journal, …)
-- Results cached in a global knowledge store keyed by file hash (avoid reprocessing)
+- Results cached in `globalKnowledgeStore` keyed by file hash
 
 **Key files:** `server/index.js`, `src/utils/pdfExtraction.ts`, `src/utils/globalKnowledgeStore.ts`
 
 ### 5.4 PDF reading & annotation
 
-- In-browser PDF viewer (zoom, page nav, fullscreen)
+- In-browser PDF viewer using locally bundled `pdfjs-dist` worker
 - Color-coded highlights (yellow, green, blue, pink, orange)
 - Page-linked and highlight-linked notes
-- Instant local persistence; cloud sync best-effort
+- Instant local persistence; PostgreSQL sync best-effort (including explicit `DELETE` sync)
 
-**Key files:** `src/components/workspace/PDFViewer.tsx`, `HighlightsPanel.tsx`, `NotePanel.tsx`, `src/utils/noteStorage.ts`, `highlightStorage.ts`
+**Key files:** `src/components/workspace/PDFViewer.tsx`, `HighlightsPanel.tsx`, `NotePanel.tsx`, `src/utils/noteStorage.ts`, `highlightStorage.ts`, `noteSync.ts`, `highlightSync.ts`
 
 ### 5.5 Citation management
 
 - Auto-generate **APA / IEEE / MLA / BibTeX** from extracted metadata
-- Deterministic citation IDs scoped by `fileHash` + format
+- Deterministic citation IDs (`{fileHash}_{format}`)
 - View / edit BibTeX; export `.txt` / `.bib` / `.rtf`
-- Synced to Supabase `citations` table
+- Synced to PostgreSQL `citations` table via `/api/citations`
 
 **Key files:** `src/utils/citationEngine.ts`, `citationNormalizer.ts`, `bibtexParser.ts`, `CitationHelper.tsx`, `citationSync.ts`
 
@@ -235,16 +239,16 @@ flowchart LR
 
 ### 5.7 Smart trash
 
-- Soft delete sets `deleted_at` + `trash_until` (+10 days)
+- Soft delete sets `deleted_at` + `trash_until` (+10 days) via `PATCH /api/documents/trash`
 - Restore clears markers and keeps notes/highlights
-- Opportunistic hard delete when retention expires **and** the hash is unreferenced
+- Reference-aware opportunistic hard delete cleans local IndexedDB and calls `DELETE /api/documents/:id`
 
 **Key files:** `src/utils/trashUtils.ts`, `trashCleanup.ts`
 
 ### 5.8 Settings
 
 - Citation defaults, highlight color, zoom, sync toggles
-- Currently **local-only** (cloud settings sync stubbed)
+- Currently **local-only** (`settingsStorage.ts`)
 
 **Key files:** `src/pages/SettingsPage.tsx`, `src/utils/settingsStorage.ts`
 
@@ -259,7 +263,7 @@ flowchart LR
 
 ## 6. High-Level Architecture
 
-Paperbase is a **3-tier cloud deployment** with a **4th local persistence tier** that is authoritative for UX:
+Paperbase runs as a **2-container VPS deployment** behind a shared Caddy reverse proxy, paired with browser-local IndexedDB/`localStorage`:
 
 ```mermaid
 flowchart TB
@@ -274,38 +278,37 @@ flowchart TB
     Clerk[Clerk Auth]
   end
 
-  subgraph CloudData["Data plane — Supabase"]
-    PG[(PostgreSQL + RLS)]
-    Obj[(Storage bucket: files)]
+  subgraph VPS["InterServer VPS"]
+    Caddy[Shared Caddy<br/>paperbase-hub.duckdns.org]
+    API["paperbase-app (:3001)<br/>Express API + Static dist/"]
+    PG[(paperbase-db<br/>PostgreSQL 16)]
   end
 
-  subgraph AIPlane["AI plane — Railway"]
-    API[Express Gemini Service]
+  subgraph Google["Google Cloud"]
     Gemini[Google Gemini API]
   end
 
   User --> FE
   FE <--> Local
   FE <--> Clerk
-  FE -->|Clerk JWT via accessToken| PG
-  FE -->|Clerk JWT via accessToken| Obj
-  FE -.->|best-effort sync| PG
-  FE -->|FormData PDF — no auth today| API
-  API --> Gemini
+  FE -->|Clerk Bearer JWT| Caddy
+  Caddy --> API
+  API -->|SQL scoped by req.userId| PG
+  API -->|PDF buffer| Gemini
 ```
 
 ### Responsibility split
 
 | Concern | Owner |
 |---------|--------|
-| UI, routing, PDF UX | React SPA |
-| Auth session | Clerk |
-| Projects / docs / notes / highlights / citations / file metadata | Supabase Postgres (via client) |
-| PDF binaries (cloud) | Supabase Storage |
-| PDF binaries (local) | IndexedDB |
-| Document metadata, notes, highlights (local) | localStorage |
-| AI bibliographic extraction | Express → Gemini |
-| Static hosting | Railway frontend service (`server-frontend.js`) |
+| UI, routing, PDF UX | React SPA (served statically by Express `dist/`) |
+| Auth session & JWT issuance | Clerk |
+| JWT verification & ownership enforcement | Express `requireAuth` (`server/middleware/auth.js`) + PostgreSQL routes |
+| Projects / docs / notes / highlights / citations (durable backup) | Self-hosted PostgreSQL 16 (`paperbase-db`) |
+| PDF binaries (local) | Browser IndexedDB (`paperbase-global-files`) |
+| Document metadata, notes, highlights (local) | Browser `localStorage` |
+| AI bibliographic extraction | Express → Gemini API |
+| HTTPS / TLS termination | Shared VPS Caddy (`mentor-connect-caddy-1`) |
 
 ---
 
@@ -325,13 +328,12 @@ flowchart TB
 
   Protected --> Pages[pages/*]
   Pages --> Components[components/*]
-  Pages --> Hooks[hooks/useSupabaseClient]
+  Pages --> Hooks[hooks/useApiClient]
   Pages --> Utils[utils/* storage + sync]
   Components --> UI[components/ui — shadcn]
-  Hooks --> Lib[lib/supabase.ts]
+  Hooks --> Lib[lib/apiClient.ts]
   Utils --> LocalStores[(IndexedDB / localStorage)]
   Utils --> Lib
-  Utils --> AIClient[VITE_API_URL fetch]
 ```
 
 ### 7.2 Routing map
@@ -360,13 +362,13 @@ Paperbase does **not** use Redux or Zustand.
 | Mechanism | Role |
 |-----------|------|
 | React `useState` / refs | Page/workspace UI state |
-| Clerk `useUser` / `useAuth` | Identity + tokens |
-| IndexedDB | Binary PDFs (global by hash; legacy by document id) |
-| localStorage | Projects, documents metadata, notes, highlights, settings, knowledge cache |
-| TanStack Query | Provider wired in `App.tsx` — **not actively used** for server state today |
-| Supabase client | Cloud read/write when online |
+| Clerk `useUser` / `useAuth` | Identity + session Bearer tokens |
+| IndexedDB | Binary PDFs (global by SHA-256 hash; legacy by document id) |
+| `localStorage` | Projects, documents metadata, notes, highlights, settings, knowledge cache |
+| TanStack Query | Provider wired in `App.tsx` |
+| `apiClient` | Authenticated REST sync to Express/PostgreSQL |
 
-**Design rule:** Persist first locally, sync second. Network latency must not gate interaction.
+**Design rule:** Persist first locally, sync second. Network latency never gates interaction.
 
 ### 7.4 UI layer
 
@@ -389,113 +391,93 @@ flowchart LR
   ProjectPage --> Trash[Trash UI + cleanup]
 ```
 
-The workspace is the product’s center of gravity: document list, PDF canvas, annotation side panels, citations, and trash all live here (`src/pages/ProjectPage.tsx`).
-
-### 7.6 How the frontend talks to backends
+### 7.6 How the frontend talks to the backend
 
 ```mermaid
 sequenceDiagram
   participant Page as React Page
   participant Local as IndexedDB / localStorage
   participant Clerk as Clerk
-  participant SB as Supabase
-  participant API as Express AI
+  participant API as Express API (:3001)
+  participant PG as PostgreSQL 16
 
   Page->>Local: Read/write instantly
-  Page->>Clerk: getToken(template: "supabase")
-  Clerk-->>Page: JWT
-  Page->>SB: PostgREST / Storage with accessToken
-  Page->>API: fetch(FormData) to VITE_API_URL
+  Page->>Clerk: getToken()
+  Clerk-->>Page: Session JWT
+  Page->>API: fetch(/api/*, Authorization: Bearer JWT)
+  API->>API: requireAuth verifies JWT (sub = userId)
+  API->>PG: Parameterized SQL scoped to userId
+  PG-->>API: Rows
+  API-->>Page: JSON response
 ```
-
-1. **Supabase** — `useSupabaseClient()` builds a client with Clerk `accessToken` callback (`src/hooks/useSupabaseClient.ts`, `src/lib/supabase.ts`).
-2. **AI API** — plain `fetch` + `FormData` from `src/utils/pdfExtraction.ts` (no auth header today).
 
 ---
 
 ## 8. Backend Architecture
 
-### 8.1 Role of the Express service
+### 8.1 Role of the unified Express service
 
-The Express app is an **AI microservice**, not the system of record for user data.
-
-```mermaid
-flowchart TB
-  Client[React SPA]
-
-  subgraph RailwayBackend["Railway — server/"]
-    Health[GET /health]
-    Extract[POST /api/extract-pdf]
-    Multer[Multer memory<br/>PDF only · 50MB]
-    Models[Model fallback loop<br/>gemini-2.5-flash → 2.0-flash → …]
-    Parse[Parse JSON metadata]
-  end
-
-  Gemini[Google Gemini]
-
-  Client --> Health
-  Client --> Extract
-  Extract --> Multer --> Models --> Parse
-  Models --> Gemini
-  Parse --> Client
-```
+`server/index.js` serves three responsibilities inside a single non-root container (`paperbase-app`):
+1. **Static SPA Hosting:** Serves compiled Vite `dist/` with SPA fallback (`index.html`).
+2. **PostgreSQL Data API:** Exposes Clerk-authenticated CRUD endpoints under `/api/*`.
+3. **AI Microservice:** Processes in-memory PDF uploads on `POST /api/extract-pdf` via Google Gemini.
 
 ### 8.2 API surface
 
 | Method | Path | Auth | Purpose |
 |--------|------|------|---------|
-| `GET` | `/health` | None | Liveness + whether Gemini is configured |
-| `POST` | `/api/extract-pdf` | **None (gap)** | Multipart field `pdf` → Gemini → bibliographic JSON |
-
-**Implementation:** single file `server/index.js` (no `routes/` / `services/` split yet).
+| `GET` | `/health` | Public | Liveness, Gemini status, and PostgreSQL connectivity |
+| `GET` / `PUT` | `/api/projects` | Clerk JWT | List or upsert user projects |
+| `PATCH` | `/api/projects/:id/access` | Clerk JWT | Update `last_accessed` timestamp |
+| `DELETE` | `/api/projects/:id` | Clerk JWT | Delete project (cascades to docs/notes/highlights) |
+| `GET` | `/api/documents/project/:projectId` | Clerk JWT | List documents in user's project |
+| `PUT` | `/api/documents` | Clerk JWT | Upsert documents (auto-registers `files` metadata row) |
+| `PATCH` | `/api/documents/trash` | Clerk JWT | Soft-delete or restore documents (`deleted_at`, `trash_until`) |
+| `DELETE` | `/api/documents/:id` | Clerk JWT | Hard-delete document & clean unreferenced `files` row |
+| `GET` / `PUT` / `DELETE` | `/api/notes/*` | Clerk JWT | Load, upsert, or delete notes |
+| `GET` / `PUT` / `DELETE` | `/api/highlights/*` | Clerk JWT | Load, upsert, or delete highlights |
+| `GET` / `PUT` | `/api/citations/*` | Clerk JWT | Load or upsert file-scoped citations |
+| `POST` | `/api/extract-pdf` | Clerk JWT | Multipart PDF (`%PDF-` verified, 50 MB max, 20 req/15m) → Gemini JSON |
 
 ### 8.3 Extraction pipeline
 
-1. Reject non-PDF / oversize (> 50 MB) via Multer filter/limits  
-2. Buffer → base64 for Gemini multimodal input  
-3. Prompt asks for a strict JSON metadata object  
-4. Try models in preference order until one succeeds  
-5. Parse / sanitize JSON and return to client  
-6. Client caches by file hash so identical PDFs skip Gemini next time  
-
-### 8.4 Frontend static server
-
-`server-frontend.js` serves the Vite `dist/` build on Railway with SPA fallback (`index.html` for client routes). This is **not** the AI API — it is packaging for the frontend Railway service.
+1. Verify Clerk JWT (`requireAuth`) and per-user rate limit (`extractLimiter`: 20 req / 15 min)
+2. Reject non-PDF MIME types, files > 50 MB, and buffers missing the `%PDF-` signature
+3. Base64-encode buffer in memory (zero disk writes) for Gemini multimodal input
+4. Try configured Gemini models (`gemini-2.5-flash` → `2.0-flash` → `2.0-flash-exp` → `2.5-pro`)
+5. Parse/return JSON metadata; client caches by `fileHash` in `globalKnowledgeStore`
 
 ---
 
 ## 9. Database & Storage Architecture
 
-### 9.1 Logical entity-relationship diagram
+### 9.1 Entity-relationship diagram
 
-> Schema is inferred from TypeScript sync mappers. **SQL migrations are not in this repository**; policies and tables are managed in the Supabase dashboard.
+> Schema is version-controlled in `server/migrations/001_init.sql` and applied idempotently on server startup by `server/db.js`.
 
 ```mermaid
 erDiagram
   projects ||--o{ documents : contains
   files ||--o{ documents : content_addressed
-  files ||--o{ highlights : content_addressed
-  files ||--o{ citations : content_addressed
   documents ||--o{ notes : has
   documents ||--o{ highlights : has
-  highlights ||--o| notes : optional_anchor
 
   projects {
-    string id PK
-    string user_id
-    string name
-    string description
+    text id PK
+    text user_id
+    text name
+    text description
     timestamptz created_at
     timestamptz last_accessed
   }
 
   documents {
-    string id PK
-    string project_id FK
-    string file_hash
-    string title
-    string file_name
-    string file_type
+    text id PK
+    text project_id FK
+    text file_hash FK
+    text title
+    text file_name
+    text file_type
     int version
     timestamptz deleted_at
     timestamptz trash_until
@@ -503,38 +485,39 @@ erDiagram
   }
 
   files {
-    string file_hash PK
-    string file_type
+    text file_hash PK
+    text file_type
     bigint size
-    string storage_url
+    text storage_url
+    timestamptz created_at
   }
 
   notes {
-    string id PK
-    string document_id FK
-    string highlight_id FK
+    text id PK
+    text document_id FK
+    text highlight_id
     text content
     timestamptz created_at
     timestamptz updated_at
   }
 
   highlights {
-    string id PK
-    string document_id FK
-    string file_hash
+    text id PK
+    text document_id FK
+    text file_hash
     int page_number
     text text
     jsonb rects
-    string color
+    text color
     timestamptz created_at
   }
 
   citations {
-    string id PK
-    string file_hash
-    string format
+    text id PK
+    text file_hash
+    text format
     text content
-    string source
+    text source
     timestamptz created_at
     timestamptz updated_at
   }
@@ -544,28 +527,19 @@ erDiagram
 
 | Table | Responsibility | Synced by |
 |-------|----------------|-----------|
-| `projects` | User research folders | `projectSync.ts` |
-| `documents` | Project membership of a hashed PDF + trash fields | `documentSync.ts` |
-| `files` | Global binary metadata + size for quotas | `uploadPdfToSupabase.ts` |
-| `notes` | Annotation text (document / highlight scoped) | `noteSync.ts` |
-| `highlights` | Selection geometry + color | `highlightSync.ts` |
-| `citations` | Format-specific citation strings keyed by hash | `citationSync.ts` |
+| `projects` | User research folders | `projectSync.ts` → `/api/projects` |
+| `documents` | Project membership of hashed PDFs + trash fields | `documentSync.ts` → `/api/documents` |
+| `files` | Global content-hash metadata (`storage_url = 'local-indexeddb'`) | `documents.js` route |
+| `notes` | Annotation text (document / highlight scoped) | `noteSync.ts` → `/api/notes` |
+| `highlights` | Selection geometry + color | `highlightSync.ts` → `/api/highlights` |
+| `citations` | Format-specific citation strings keyed by hash | `citationSync.ts` → `/api/citations` |
 
-### 9.3 Object storage
-
-| Concern | Detail |
-|---------|--------|
-| Bucket | `files` |
-| Object key | `{fileHash}.pdf` |
-| Upload mode | Immutable (`upsert: false`) — first writer wins |
-| DB pointer | `files.storage_url` ≈ `files/{hash}.pdf` |
-
-### 9.4 Local persistence map
+### 9.3 Local persistence map
 
 ```mermaid
 flowchart LR
   subgraph IndexedDB
-    GFS["paperbase-global-files<br/>binary by SHA-256"]
+    GFS["paperbase-global-files<br/>PDF binary by SHA-256"]
     LFS["paperbase-files<br/>binary by document id (legacy)"]
   end
 
@@ -582,14 +556,11 @@ flowchart LR
   Workspace --> localStorage
 ```
 
-### 9.5 RLS model (intended)
+### 9.4 Server-side authorization model
 
-- Clerk JWT template `"supabase"` includes `role: "authenticated"`
-- JWT `sub` = Clerk user id
-- Typical policy shape for ownership tables: `user_id = auth.jwt()->>'sub'`
-- Document/note/highlight access should be constrained via project ownership joins (configured in dashboard)
-
-> **Note:** Policy SQL is not version-controlled in-repo. Treat dashboard RLS as part of the production contract.
+- Clerk session JWT (`Authorization: Bearer <token>`) is verified on every `/api/*` request via `@clerk/backend` `verifyToken(token, { secretKey })`.
+- `req.userId = payload.sub` is injected into Express routes.
+- All queries filter or join through `projects.user_id = $userId`, and `ON CONFLICT` upserts include ownership `WHERE` guards so one user can never overwrite another user's IDs.
 
 ---
 
@@ -602,8 +573,8 @@ sequenceDiagram
   participant U as User
   participant FE as React SPA
   participant C as Clerk
-  participant S as Supabase
-  participant API as Express AI
+  participant API as Express Server
+  participant PG as PostgreSQL 16
 
   U->>FE: Open /signin
   FE->>C: Clerk SignIn component
@@ -611,17 +582,13 @@ sequenceDiagram
   C-->>FE: Session cookie / token
   FE->>FE: ProtectedRoute checks isSignedIn
 
-  Note over FE,S: Data plane
-  FE->>C: getToken({ template: "supabase" })
-  C-->>FE: JWT (sub, role=authenticated)
-  FE->>S: Query / Storage with accessToken
-  S->>S: RLS evaluates auth.jwt()
-  S-->>FE: Only caller's rows / objects
-
-  Note over FE,API: AI plane (current)
-  FE->>API: POST /api/extract-pdf
-  API-->>FE: Metadata JSON
-  Note right of API: No Clerk verification today
+  FE->>C: getToken()
+  C-->>FE: Session JWT (sub = userId)
+  FE->>API: /api/* with Authorization: Bearer JWT
+  API->>API: verifyToken() via @clerk/backend
+  API->>PG: Ownership-scoped SQL (user_id = req.userId)
+  PG-->>API: Authorized rows
+  API-->>FE: JSON
 ```
 
 ### 10.2 Layers of protection
@@ -629,24 +596,9 @@ sequenceDiagram
 | Layer | Mechanism | Effect |
 |-------|-----------|--------|
 | **Route** | `ProtectedRoute` | Unauthenticated users redirected to `/signin` |
-| **Identity** | Clerk session | User id for localStorage namespacing and JWT `sub` |
-| **Database** | Supabase RLS | Row isolation by JWT claims |
-| **Storage** | Supabase Storage policies | Object access control (dashboard-configured) |
-| **AI API** | *(missing)* | Anyone who can reach `VITE_API_URL` can call extraction |
-
-### 10.3 Roles
-
-**Single role:** authenticated user.  
-No admin, mentor, or org roles. Isolation is **per-user**, not multi-tenant RBAC.
-
-### 10.4 Clerk ↔ Supabase contract
-
-Required Clerk JWT template (`supabase`):
-
-- `sub` — Clerk user id (must match `projects.user_id`)
-- `role` — must be `"authenticated"` for Supabase RLS role checks
-
-Client construction lives in `createSupabaseClient(getAccessToken)` and `useSupabaseClient()`.
+| **Identity** | Clerk session | User id for `localStorage` namespacing and JWT `sub` |
+| **API Auth** | `requireAuth` (`server/middleware/auth.js`) | Rejects unauthenticated `/api/*` & `/api/extract-pdf` requests with `401` |
+| **Database** | Ownership SQL joins + internal network | Per-user row isolation; Postgres port `5432` unreachable externally |
 
 ---
 
@@ -659,25 +611,23 @@ sequenceDiagram
   participant U as User
   participant P as ProjectPage
   participant Hash as fileHash SHA-256
-  participant GFS as GlobalFileStore
-  participant SB as Supabase
-  participant API as Express
+  participant GFS as GlobalFileStore (IndexedDB)
+  participant API as Express API
   participant GM as Gemini
-  participant Cite as citationEngine
+  participant PG as PostgreSQL 16
 
   U->>P: Drop / select PDF
   P->>Hash: computeFileHash(file)
   Hash-->>P: fileHash
+  P->>P: canUploadFile (50 MB check)
 
   alt File not in IndexedDB
     P->>GFS: saveGlobalFile(hash, blob)
   end
 
-  P->>SB: uploadPdfToSupabase (dedup on files.file_hash)
-  SB-->>P: storage_url / existing row
-
   alt Knowledge cache miss
-    P->>API: POST /api/extract-pdf
+    P->>API: POST /api/extract-pdf (Bearer JWT)
+    API->>API: Check %PDF- magic bytes + rate limit
     API->>GM: generateContent(PDF + prompt)
     GM-->>API: JSON metadata
     API-->>P: metadata
@@ -686,10 +636,11 @@ sequenceDiagram
     P->>P: Reuse cached metadata
   end
 
-  P->>Cite: generate APA / IEEE / MLA / BibTeX
-  P->>SB: syncCitationsToBackend
+  P->>API: PUT /api/citations
+  API->>PG: Upsert citations
   P->>P: Write document row to localStorage
-  P->>SB: syncDocumentToBackend (best-effort)
+  P->>API: PUT /api/documents (best-effort)
+  API->>PG: Upsert files metadata + document
 ```
 
 ### 11.2 Read & annotate
@@ -698,20 +649,16 @@ sequenceDiagram
 sequenceDiagram
   participant U as User
   participant P as ProjectPage
-  participant Local as Local stores
-  participant SB as Supabase
+  participant Local as IndexedDB / localStorage
+  participant API as Express API
 
   U->>P: Open /project/:id + select document
-  P->>Local: Load metadata + PDF blob
-  alt Blob missing locally
-    P->>SB: Download from Storage
-    P->>Local: Cache blob
-  end
-  P-->>U: Render PDFViewer
+  P->>Local: Load metadata + PDF blob from IndexedDB
+  P-->>U: Render PDFViewer (bundled worker)
 
-  U->>P: Create highlight / note
+  U->>P: Create / update / delete highlight or note
   P->>Local: Persist immediately
-  P->>SB: syncHighlight / syncNote (best-effort)
+  P->>API: PUT or DELETE /api/highlights or /api/notes (best-effort)
 ```
 
 ### 11.3 Trash → restore → hard delete
@@ -719,17 +666,15 @@ sequenceDiagram
 ```mermaid
 stateDiagram-v2
   [*] --> Active
-  Active --> SoftDeleted: Soft delete\n(deleted_at, trash_until = now+10d)
-  SoftDeleted --> Active: Restore
+  Active --> SoftDeleted: Soft delete\n(PATCH /api/documents/trash)
+  SoftDeleted --> Active: Restore\n(deleted_at = null)
   SoftDeleted --> HardDeleted: Retention expired\nAND hash unreferenced
-  HardDeleted --> [*]: Remove Storage object,\nfiles row, local blob,\nknowledge, document row
+  HardDeleted --> [*]: Remove local IndexedDB blob,\nknowledge, and DELETE /api/documents/:id
 ```
-
-Hard delete is **reference-aware**: a shared hash used by another project document must not be purged.
 
 ### 11.4 Project recovery
 
-If local project list is empty after sign-in, the app can hydrate from Supabase `projects` (and related rows) into localStorage — cloud acts as disaster recovery, not the hot path.
+If local `localStorage` is empty after sign-in on a device, `DashboardPage` calls `GET /api/projects` and `ProjectPage` calls `GET /api/documents/project/:id` to hydrate metadata from PostgreSQL.
 
 ---
 
@@ -740,20 +685,19 @@ flowchart TB
   Action[User action]
   LocalWrite[Write local store]
   UI[Update UI]
-  Sync[Fire-and-forget sync*]
-  Cloud[(Supabase)]
+  Sync[Authenticated async sync]
+  PG[(PostgreSQL 16)]
 
   Action --> LocalWrite --> UI
-  LocalWrite --> Sync --> Cloud
-  Sync -.->|failure logged| Ignore[Do not block UX]
+  LocalWrite --> Sync --> PG
+  Sync -.->|failure ignored| Ignore[Do not block UX]
 ```
 
 | Rule | Implementation |
 |------|----------------|
-| Local is source of truth | Comments and structure in `*Sync.ts` utilities |
-| Sync is non-blocking | Errors logged; functions return boolean success |
-| Dedup before AI / upload | SHA-256 + global stores |
-| Cloud hydrate on empty | Dashboard / project recovery paths |
+| Local is source of truth | `localStorage` & IndexedDB always update synchronously first |
+| Sync is non-blocking | `*Sync.ts` calls return boolean/count without throwing to UI |
+| Dedup before AI | SHA-256 + `globalKnowledgeStore` |
 
 ---
 
@@ -761,74 +705,56 @@ flowchart TB
 
 ```mermaid
 flowchart LR
-  subgraph Railway
-    FESvc[Frontend service<br/>npm run build → node server-frontend.js]
-    BESvc[Backend service<br/>root: server/]
+  GH[GitHub Actions<br/>npm ci + tsc + vite build] -->|SCP/SSH release.tar.gz| VPS
+
+  subgraph VPS["InterServer VPS (162.35.113.130)"]
+    Caddy["Shared Caddy (mentor-connect-caddy-1)<br/>HTTPS :443 → paperbase-hub.duckdns.org"]
+    App["paperbase-app (:3001)<br/>non-root USER node"]
+    DB[("paperbase-db<br/>postgres:16-alpine (128MB buffers)")]
+    Cron["Nightly Cron (03:00)<br/>backup-to-github.sh"]
   end
 
-  subgraph SupabaseCloud[Supabase]
-    PG[(Postgres)]
-    ST[(Storage)]
+  subgraph BackupRepo["Private GitHub Repo"]
+    Enc["paperbase-db-backups<br/>AES-256 *.dump.enc"]
   end
 
-  subgraph ClerkCloud[Clerk]
-    Auth[Auth & JWT templates]
-  end
-
-  subgraph Google[Google Cloud AI]
-    Gemini[Gemini API]
-  end
-
-  User --> FESvc
-  FESvc --> Auth
-  FESvc --> PG
-  FESvc --> ST
-  FESvc --> BESvc
-  BESvc --> Gemini
+  User --> Caddy --> App --> DB
+  DB --> Cron --> Enc
+  App --> Gemini[Google Gemini API]
 ```
 
 | Piece | Mechanism |
 |-------|-----------|
-| Frontend build | `npm run build` (Vite) |
-| Frontend serve | `npm start` → `server-frontend.js` |
-| Backend | Railway service with root `server/` |
-| Node | 20 (`.nvmrc`, `nixpacks.toml`) |
-| Restart policy | `railway.json` — ON_FAILURE, max 10 |
-| CI / automated tests | **Not present** in-repo |
-
-**Deploy checklist**
-
-1. Set frontend `VITE_*` at **build** time on Railway  
-2. Point `VITE_API_URL` at the backend public URL  
-3. Set `GEMINI_API_KEY` on the backend service  
-4. Configure Clerk JWT template `supabase`  
-5. Confirm Supabase RLS + Storage policies match the sync layer  
+| Build pipeline | GitHub Actions compiles Vite `dist/` (offloaded from 1-core VPS) |
+| Runtime containers | `docker-compose.yml` (`paperbase-app` `512m` limit + `paperbase-db` `256m` limit) |
+| Reverse proxy | Existing `mentor-connect-caddy-1` via `webproxy` external network (`/root/mentor-connect/Caddyfile`) |
+| Health checks | Container healthcheck on `http://127.0.0.1:3001/health` + `pg_isready` |
+| Backups | Nightly `pg_dump -Fc` encrypted via AES-256 (`openssl`) pushed to private `paperbase-db-backups` repo |
 
 ---
 
 ## 14. Security Model
 
-### 14.1 Strengths
+### 14.1 Controls implemented
 
 | Control | Detail |
 |---------|--------|
-| Secret isolation | `GEMINI_API_KEY` only on server |
-| Client keys | Publishable Clerk + Supabase anon keys only |
-| Env hygiene | `.env` gitignored; see `SECURITY_AUDIT.md` |
-| RLS-ready data path | Clerk JWT wired via `accessToken` |
-| Dedup + quotas | Reduce storage abuse surface |
-| Trash hard-delete checks | Shared hashes not deleted while referenced |
+| **Authenticated API & AI** | `@clerk/backend` `verifyToken()` required on all `/api/*` routes including `/api/extract-pdf` |
+| **HTTP security headers** | `helmet` CSP (`'self'`, Clerk Dev, Google Fonts, `blob:` PDF worker), `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN` |
+| **Rate limiting** | `300 req / 15 min` on `/api/*`; `20 req / 15 min` per user on `/api/extract-pdf` |
+| **File & payload validation** | `%PDF-` magic-byte check, 50 MB upload cap, `1mb` JSON limit |
+| **Production error sanitization** | Stack traces and raw Gemini output suppressed in production |
+| **Container & DB isolation** | Non-root `USER node`, `no-new-privileges:true`, Postgres on internal-only `paperbase_internal` network |
+| **Secret & backup hygiene** | `.env` gitignored and `chmod 600`; nightly DB backups AES-256 encrypted before GitHub push |
+| **Local PDF.js worker** | Bundled inside `dist/assets/` (removed external `unpkg.com` script) |
 
-### 14.2 Known gaps
+### 14.2 Known remaining considerations
 
-| Risk | Severity | Mitigation direction |
-|------|----------|----------------------|
-| Unauthenticated `/api/extract-pdf` + open CORS | High (cost abuse) | Require Clerk JWT / shared secret + rate limits |
-| Verbose 500 error payloads | Medium | Sanitize production errors |
-| Some sync paths use default (unauth) Supabase client | Medium | Always pass authenticated client |
-| RLS SQL not in repo | Medium | Add migrations / policy-as-code |
-| localStorage XSS exposure | Inherent SPA | Strict CSP, dependency hygiene |
-| Quota query under wrong client/RLS | Low–Med | Authenticated aggregate or RPC |
+| Item | Severity | Direction |
+|------|----------|-----------|
+| `react-router-dom` v6 advisory | Low–Med | Upgrade to v7 when ready for breaking router API changes |
+| `localStorage` shared-browser persistence | Low | Intentional for offline-first PDF access; clear browser data when using shared machines |
+| Clerk Development mode on DuckDNS | Operational | Switch to a custom domain with DNS CNAMEs (or `/__clerk` proxy) when moving to Clerk Production |
 
 ---
 
@@ -836,26 +762,22 @@ flowchart LR
 
 | Constraint | Value | Where |
 |------------|-------|-------|
-| AI upload max | 50 MB PDF | Multer in `server/index.js` |
-| Free-tier style per-file cap | ~25 MB | `storageUsage.ts` |
-| Approximate total cloud cap | ~900 MB | Sum of `files.size` |
+| PDF upload / AI extraction max | 50 MB PDF | `storageUsage.ts` & Multer in `server/index.js` |
+| JSON body max | 1 MB | `server/index.js` |
+| API rate limits | 300/15m API, 20/15m AI | `express-rate-limit` in `server/index.js` |
 | Trash retention | 10 days | `trashUntil` |
-| Gemini models tried | flash / pro variants | Fallback list in server |
+| Gemini models tried | `2.5-flash` / `2.0-flash` / `2.5-pro` | `server/index.js` |
 | Citation formats | APA, IEEE, MLA, BibTeX | `citationEngine.ts` |
 
 ---
 
 ## 16. Future Considerations
 
-These are **not** implemented; they are logical next steps implied by the current design:
-
-1. **Secure the AI API** — Clerk middleware, rate limiting, request size accounting  
-2. **Versioned schema** — `supabase/migrations` for tables + RLS  
-3. **Unify authenticated clients** — no fallback unauth Supabase usage in sync/trash  
-4. **Conflict resolution** — if multi-device edits diverge, define LWW vs merge rules explicitly  
-5. **Optional RAG** — embeddings on extracted text would be a new plane (vector store + retrieval API)  
-6. **CI** — lint, typecheck, and smoke tests on PR  
-7. **Settings cloud sync** — finish the stubbed backend path  
+1. **Automated CI smoke/integration tests** on pull requests (Vitest + Supertest against ephemeral Postgres)
+2. **Router upgrade** from `react-router-dom` v6 → v7
+3. **Settings cloud sync** — persist `settingsStorage.ts` preferences in PostgreSQL
+4. **Custom domain + Clerk Production** when moving off `paperbase-hub.duckdns.org`
+5. **Optional cross-device PDF sync** (e.g., S3/R2 or VPS disk volume) if multi-device binary recovery is needed later
 
 ---
 
@@ -864,19 +786,20 @@ These are **not** implemented; they are logical next steps implied by the curren
 | Area | Path |
 |------|------|
 | App shell & routes | `src/App.tsx` |
-| Clerk ↔ Supabase | `src/hooks/useSupabaseClient.ts`, `src/lib/supabase.ts` |
-| AI server | `server/index.js` |
-| Frontend static host | `server-frontend.js` |
-| Workspace | `src/pages/ProjectPage.tsx` |
-| Dashboard | `src/pages/DashboardPage.tsx` |
+| Auth API client | `src/hooks/useApiClient.ts`, `src/lib/apiClient.ts` |
+| Unified Express server | `server/index.js`, `server/db.js`, `server/middleware/auth.js` |
+| PostgreSQL schema | `server/migrations/001_init.sql` |
+| Express CRUD routes | `server/routes/{projects,documents,notes,highlights,citations}.js` |
+| Workspace & Dashboard | `src/pages/ProjectPage.tsx`, `src/pages/DashboardPage.tsx` |
 | Sync layer | `src/utils/{project,document,note,highlight,citation}Sync.ts` |
-| Upload / dedup | `src/utils/uploadPdfToSupabase.ts`, `globalFileStore.ts`, `fileHash.ts` |
+| Local storage / dedup | `src/utils/globalFileStore.ts`, `globalKnowledgeStore.ts`, `fileHash.ts`, `storageUsage.ts` |
 | AI client | `src/utils/pdfExtraction.ts` |
 | Citations | `src/utils/citationEngine.ts` |
 | Trash | `src/utils/trashUtils.ts`, `trashCleanup.ts` |
-| Deploy | `railway.json`, `nixpacks.toml` |
+| Container & CI/CD | `docker-compose.yml`, `server/Dockerfile`, `.github/workflows/deploy.yml`, `deploy.sh` |
+| Migration & backups | `scripts/migrate-from-supabase.sh`, `scripts/backup-to-github.sh` |
 | Prior short overview | `SYSTEM_OVERVIEW.md` |
-| Env leakage audit | `SECURITY_AUDIT.md` |
+| Security audit | `SECURITY_AUDIT.md` |
 
 ---
 
@@ -884,13 +807,9 @@ These are **not** implemented; they are logical next steps implied by the curren
 
 | Term | Meaning |
 |------|---------|
-| **Source of truth** | Local IndexedDB / localStorage for interactive state |
-| **Best-effort sync** | Cloud write that may fail without failing the UX |
-| **File hash** | SHA-256 of PDF bytes; content address for storage + AI cache |
+| **Source of truth** | Local IndexedDB / `localStorage` for interactive state and PDF binaries |
+| **Best-effort sync** | Non-blocking PostgreSQL write that logs/ignores transient network errors |
+| **File hash** | SHA-256 of PDF bytes; content address for local storage and AI cache |
 | **Global knowledge** | Cached Gemini metadata keyed by file hash |
-| **Soft delete** | Document marked deleted with retention window; restoreable |
-| **RLS** | Postgres Row Level Security evaluated against JWT claims |
-
----
-
-*This document describes the system as implemented in the repository. Where docs and code previously disagreed (e.g. claimed API auth, note column shapes, server folder layout), this design doc prefers the code.*
+| **Soft delete** | Document marked deleted with 10-day retention window; restoreable |
+| **webproxy** | Shared external Docker bridge network connecting `mentor-connect-caddy-1` to `paperbase-app` |

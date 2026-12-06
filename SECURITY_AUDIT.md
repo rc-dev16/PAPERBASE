@@ -1,138 +1,48 @@
-# Security Audit - Environment Variable Leakage Check
+# Security Audit — Architecture & Environment Check
 
-**Date:** 2025-01-XX  
-**Status:** ✅ **PASSED** - No environment variable leakage detected
+**Status:** ✅ **PASSED (Post-Migration Hardened)**
 
 ## Summary
 
-A comprehensive security audit was performed to check for environment variable leakage, hardcoded secrets, API keys, and sensitive credentials in the codebase. **No security issues were found.**
+Paperbase was audited across frontend code, Express API routes, Docker/CI/CD configuration, and VPS networking following migration from Railway & Supabase Cloud to InterServer VPS + self-hosted PostgreSQL 16.
 
-## ✅ Security Checks Performed
+## ✅ Security Controls Implemented
 
-### 1. Environment Variable Usage
-- ✅ **Frontend**: All environment variables properly loaded via `import.meta.env.VITE_*`
-- ✅ **Backend**: All environment variables properly loaded via `process.env.*`
-- ✅ No hardcoded values found
+### 1. Environment Variables & Secrets Hygiene
+- `.env` and `server/.env` are excluded in `.gitignore` and have never been committed to git.
+- Production secrets (`POSTGRES_*`, `CLERK_SECRET_KEY`, `GEMINI_API_KEY`) are stored in GitHub Actions Secrets, written with `chmod 600 .env` on the VPS, and never exposed to the Vite frontend bundle.
+- Frontend only receives public build-time variables (`VITE_CLERK_PUBLISHABLE_KEY`, `VITE_API_URL`).
 
-### 2. API Keys & Secrets
-- ✅ No hardcoded API keys (Clerk, Supabase, Gemini)
-- ✅ No JWT tokens hardcoded in source code
-- ✅ No passwords or credentials in source files
-- ✅ No Supabase secret keys exposed (only publishable keys used)
+### 2. Authentication & Authorization (`server/middleware/auth.js`)
+- Every `/api/*` route—including `POST /api/extract-pdf` and all PostgreSQL CRUD routes—requires a valid Clerk session JWT verified via `@clerk/backend` `verifyToken()`.
+- All database queries scope ownership by `req.userId` (`projects.user_id = $userId`) through verified SQL joins.
 
-### 3. Service URLs
-- ✅ No hardcoded production URLs
-- ✅ No hardcoded Supabase project URLs
-- ✅ No hardcoded Clerk domain URLs
-- ✅ Only safe default for development: `http://localhost:3001` in `pdfExtraction.ts`
+### 3. API & Upload Hardening (`server/index.js`)
+- **HTTP Security Headers (`helmet`):** Sets `Content-Security-Policy` (restricted to `'self'`, Clerk Dev `*.clerk.accounts.dev`, Google Fonts, and locally bundled PDF.js `blob:` worker—zero external `unpkg.com` script dependency), `X-Content-Type-Options: nosniff`, and `X-Frame-Options: SAMEORIGIN`.
+- **Rate Limiting (`express-rate-limit`):** `300 req / 15 min` on `/api/*`; `20 req / 15 min` per authenticated `userId` on `POST /api/extract-pdf`.
+- **CORS:** Restricted to `ALLOWED_ORIGIN` (`https://paperbase-hub.duckdns.org`).
+- **Payload & File Validation:** `express.json({ limit: '1mb' })`, Multer `50 MB` cap, and `%PDF-` magic-byte signature verification on uploaded PDF buffers.
+- **Error Sanitization:** Stack traces and raw Gemini model responses are suppressed from production HTTP `500` payloads.
 
-### 4. Console Logging
-- ✅ No console.log statements exposing secrets
-- ✅ Server only logs warnings about missing keys (not actual key values)
-- ✅ No sensitive data logged to console
+### 4. Container & Database Isolation (`docker-compose.yml`, `server/Dockerfile`)
+- `paperbase-app` runs as non-root `USER node` with `no-new-privileges:true`.
+- `paperbase-db` (`postgres:16-alpine`) runs with `no-new-privileges:true` on an isolated internal Docker network (`paperbase_internal`); port `5432` is never exposed to the host or public internet.
+- Automated nightly `pg_dump` backups are encrypted with AES-256 (`openssl enc -aes-256-cbc -pbkdf2`) before pushing to a separate private GitHub repository (`scripts/backup-to-github.sh`).
 
-### 5. File System Security
-- ✅ `.env` files properly excluded in `.gitignore`
-- ✅ `.env.local` and `.env.production` also ignored
-- ✅ `.env` files are not tracked in version control
+## 📋 Environment Variables Inventory
 
-## 📋 Environment Variables Audit
+### Frontend (Safe for Browser Bundle)
+- `VITE_CLERK_PUBLISHABLE_KEY` — Clerk publishable key
+- `VITE_API_URL` — Backend origin (`https://paperbase-hub.duckdns.org` in production)
 
-### Frontend Variables (Safe to expose in client)
-- `VITE_CLERK_PUBLISHABLE_KEY` - ✅ Safe (public key, designed for browser)
-- `VITE_SUPABASE_URL` - ✅ Safe (public URL, RLS protects data)
-- `VITE_SUPABASE_PUBLISHABLE_KEY` - ✅ Safe (anon key, RLS protects data)
-- `VITE_API_URL` - ✅ Safe (API endpoint URL only)
+### Backend (Server-Only Secrets)
+- `DATABASE_URL` — Internal PostgreSQL connection URI
+- `CLERK_SECRET_KEY` — Clerk secret key for JWT verification
+- `GEMINI_API_KEY` — Google Gemini API key
+- `ALLOWED_ORIGIN` — Allowed CORS origin(s)
+- `PORT` — Express listen port (`3001`)
 
-### Backend Variables (Must remain secret)
-- `GEMINI_API_KEY` - ✅ Properly loaded from `process.env`
-- `PORT` - ✅ Safe (defaults to 3001 for development)
+## ⚠️ Remaining Low-Priority / Tracked Items
 
-## 🔍 Code Review Findings
-
-### Files Checked
-
-#### ✅ `src/App.tsx`
-```typescript
-const clerkPubKey = import.meta.env.VITE_CLERK_PUBLISHABLE_KEY;
-```
-- Properly loads from environment variable
-- No hardcoded values
-
-#### ✅ `src/lib/supabase.ts`
-```typescript
-const supabaseUrl = import.meta.env.VITE_SUPABASE_URL;
-const supabasePublishableKey = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY;
-```
-- Properly loads from environment variables
-- Uses publishable keys (safe for client-side)
-
-#### ✅ `src/utils/pdfExtraction.ts`
-```typescript
-const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:3001';
-```
-- Properly loads from environment variable
-- Safe default for development only
-
-#### ✅ `server/index.js`
-```javascript
-const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
-```
-- Properly loads from environment variable
-- No hardcoded API keys
-- Only logs warnings (not key values)
-
-## ⚠️ Security Best Practices Followed
-
-1. ✅ **Separation of Concerns**
-   - Client-side uses only publishable keys
-   - Secret keys only used server-side
-
-2. ✅ **Row-Level Security (RLS)**
-   - Supabase RLS policies protect data
-   - Publishable keys are safe when RLS is enabled
-
-3. ✅ **No Secrets in Client Code**
-   - All sensitive operations happen server-side
-   - Frontend only uses public/anon keys
-
-4. ✅ **Environment Variable Validation**
-   - Frontend validates Clerk key exists
-   - Backend checks for Gemini API key
-
-5. ✅ **Git Ignore Protection**
-   - `.env` files are properly excluded
-   - Build artifacts (`dist`) are excluded
-
-## 📝 Recommendations
-
-### Current Status: ✅ Secure
-
-No immediate action required. The codebase follows security best practices.
-
-### Ongoing Security Checklist
-
-- [ ] Regularly rotate API keys
-- [ ] Review Supabase RLS policies periodically
-- [ ] Monitor for unexpected API usage
-- [ ] Keep dependencies up to date
-- [ ] Use environment-specific `.env` files for production
-- [ ] Never commit `.env` files to version control
-- [ ] Use secret management in production (e.g., Vercel/Railway environment variables)
-
-## 🔐 Production Deployment Checklist
-
-Before deploying to production, ensure:
-
-1. ✅ Environment variables are set in hosting platform (Vercel/Railway)
-2. ✅ `.env` files are NOT included in build artifacts
-3. ✅ `VITE_API_URL` points to production backend URL
-4. ✅ Clerk uses production domain (custom domain recommended)
-5. ✅ Supabase RLS policies are properly configured
-6. ✅ API rate limiting is configured
-7. ✅ Error messages don't leak sensitive information
-
----
-
-**Audit Result:** ✅ **PASSED** - Codebase is secure, no environment variable leakage detected.
-
+- **`react-router-dom` v6 → v7:** `npm audit --omit=dev` on `server/` reports **0 vulnerabilities**; root frontend has 1 high advisory in `react-router-dom` v6 requiring a breaking upgrade to v7 and 4 moderate advisories in build-time `sucrase`/`glob` dependencies.
+- **Shared Browser Local Storage:** `project-{id}-documents` and `paperbase-global-knowledge` remain in browser `localStorage` across sessions by design for offline-first PDF access; users on shared public computers should clear browser data on sign-out.

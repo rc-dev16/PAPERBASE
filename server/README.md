@@ -1,6 +1,11 @@
-# Paperbase Server - PDF Extraction API
+# Paperbase Server — Unified Express & PostgreSQL Backend
 
-Server-side API service for extracting PDF metadata and information using Google's Gemini API.
+Node.js 20 Express service for Paperbase Research Hub. It handles:
+- **PostgreSQL 16 CRUD API** (`/api/projects`, `/api/documents`, `/api/notes`, `/api/highlights`, `/api/citations`)
+- **Clerk JWT Authentication** (`server/middleware/auth.js` via `@clerk/backend`)
+- **AI PDF Metadata Extraction** (`POST /api/extract-pdf` via Google Gemini API, in-memory only)
+- **Production SPA Hosting** (serves built `../dist` or `./dist` with React Router `*` fallback)
+- **Security Middleware** (`helmet` CSP & headers, `express-rate-limit`, restricted CORS, `%PDF-` signature check)
 
 ## Setup
 
@@ -10,84 +15,65 @@ Server-side API service for extracting PDF metadata and information using Google
    npm install
    ```
 
-2. **Set up environment variables:**
-   ```bash
-   cp .env.example .env
-   ```
-   
-   Edit `.env` and add your Gemini API key:
-   ```
-   GEMINI_API_KEY=your_gemini_api_key_here
+2. **Set up environment variables (`server/.env`):**
+   ```env
    PORT=3001
+   DATABASE_URL=postgresql://paperbase:your_password@localhost:5432/paperbase
+   CLERK_SECRET_KEY=sk_test_your_clerk_secret_key
+   GEMINI_API_KEY=your_gemini_api_key
+   ALLOWED_ORIGIN=http://localhost:8080
    ```
 
-3. **Get Gemini API Key:**
-   - Visit: https://aistudio.google.com/app/apikey
-   - Create a new API key
-   - Copy it to your `.env` file
+3. **Database schema:**
+   On startup, `server/db.js` automatically runs `server/migrations/001_init.sql` idempotently to ensure all 6 tables (`projects`, `files`, `documents`, `notes`, `highlights`, `citations`) and indexes exist.
 
 ## Running the Server
 
-**Development mode (with auto-reload):**
 ```bash
+# Development mode (with auto-reload)
 npm run dev
-```
 
-**Production mode:**
-```bash
+# Production mode
 npm start
 ```
 
-The server will run on `http://localhost:3001` by default.
+The server listens on `http://localhost:3001` by default.
 
 ## API Endpoints
 
-### Health Check
-```
-GET /health
-```
-Returns server status and Gemini API configuration status.
+All `/api/*` endpoints require `Authorization: Bearer <clerk_session_token>`.
+
+### Health Check (Public)
+- `GET /health` — Returns `{ status: 'ok', geminiConfigured, dbConfigured, dbConnected }`
+
+### Projects
+- `GET /api/projects` — List projects for authenticated user
+- `PUT /api/projects` — Upsert `{ project }` or `{ projects }`
+- `PATCH /api/projects/:id/access` — Update `last_accessed`
+- `DELETE /api/projects/:id` — Delete project (cascades to documents/notes/highlights)
+
+### Documents
+- `GET /api/documents/project/:projectId` — List documents for user's project
+- `PUT /api/documents` — Upsert `{ document }` or `{ documents }`
+- `PATCH /api/documents/trash` — Update `deleted_at` / `trash_until` for `{ documentIds }`
+- `DELETE /api/documents/:id` — Hard-delete document and clean up unreferenced `files` metadata row
+
+### Notes & Highlights
+- `GET /api/notes/document/:documentId` | `PUT /api/notes` | `DELETE /api/notes/:id`
+- `GET /api/highlights/document/:documentId` | `PUT /api/highlights` | `DELETE /api/highlights/:id`
+
+### Citations
+- `GET /api/citations/:fileHash` | `PUT /api/citations`
 
 ### Extract PDF Information
-```
-POST /api/extract-pdf
-Content-Type: multipart/form-data
-
-Body:
-  pdf: <PDF file>
-```
-
-**Response:**
-```json
-{
-  "success": true,
-  "data": {
-    "title": "Paper Title",
-    "authors": ["Author 1", "Author 2"],
-    "abstract": "Abstract text...",
-    "keywords": ["keyword1", "keyword2"],
-    "journal": "Journal Name",
-    "doi": "10.1234/example",
-    "year": 2024,
-    ...
-  },
-  "fileName": "paper.pdf"
-}
-```
+- `POST /api/extract-pdf` (`multipart/form-data`, field `pdf`, max 50 MB, `%PDF-` signature validated, rate-limited to 20 requests / 15 min per user)
 
 ## Environment Variables
 
-- `GEMINI_API_KEY` (required): Your Google Gemini API key
-- `PORT` (optional): Server port (default: 3001)
-
-## Frontend Configuration
-
-Update your frontend `.env` or `vite.config.ts` to point to the server:
-
-```env
-VITE_API_URL=http://localhost:3001
-```
-
-Or update `src/utils/pdfExtraction.ts` to change the `API_BASE_URL`.
-
-
+| Variable | Required | Description |
+|---|---|---|
+| `DATABASE_URL` | Yes | PostgreSQL connection string |
+| `CLERK_SECRET_KEY` | Yes | Clerk secret key for JWT verification |
+| `GEMINI_API_KEY` | Yes (for AI) | Google Gemini API key |
+| `ALLOWED_ORIGIN` | Recommended | Comma-separated CORS origin(s) |
+| `PORT` | Optional | Server port (default: `3001`) |
